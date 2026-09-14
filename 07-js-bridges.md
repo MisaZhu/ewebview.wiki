@@ -1,117 +1,119 @@
-# 第 7 章 · JS 桥接层：DOM / Event / Web
+# Chapter 7 · JS Bridges: DOM / Event / Web
 
-`jsnative/natives/` 下的四个文件是 mario VM 与引擎之间的**桥**（bridge）。它们纯 C、平台无关、不认识 litehtml——每个桥定义一张回调表（`js_*_callbacks_t`），由引擎（`EWebJs.cc` / `EWebCanvasGlue.cc` 里的静态成员）实现。JS 调 DOM 方法 → 桥翻译成回调 → 引擎操作 litehtml 文档，这条路是 HTML/CSS/JS 协同的主干道。
+> Language: **English** | [中文](07-js-bridges.zh)
 
-```
-JS 脚本: document.getElementById("x").textContent = "hi"
-   │
-   ▼ js_dom.c native（纯 C，mario 对象操作）
-   js_dom_callbacks_t.get_element_by_id / el_set_text   ← 回调表
-   │
-   ▼ EWebJs.cc: jsGetElementById / jsElSetText（引擎静态成员）
-   litehtml::document / element（引擎线程，同一棵树）
-   │
-   ▼ jsMarkLayoutDirty() → 标脏 → 引擎重排 → 重绘新帧
-```
-
-## 7.1 注册顺序与共享上下文
-
-`initJsVm()` 中的注册顺序是**强制**的（后面的桥要查前面的桥注册的类与全局对象）：
+The four files under `jsnative/natives/` are the **bridges** between the mario VM and the engine. They are pure C, platform-agnostic, and know nothing of litehtml — each bridge defines a callback table (`js_*_callbacks_t`) implemented by the engine (as static members in `EWebJs.cc` / `EWebCanvasGlue.cc`). JS calls a DOM method → the bridge translates it into a callback → the engine operates the litehtml document; this path is the main artery of HTML/CSS/JS cooperation.
 
 ```
-vm_init(vm, reg_all_natives)      // mario 内建类（Object/Array/Console/...）
-js_register_dom_natives(vm, ctx, &dom_cb)   // Document/Element + window/document 全局
-registerCanvasNatives(vm)                   // 挂 getContext 到 Element 类
-js_register_event_natives(vm)               // Event/EventTarget + on* 属性
+JS script: document.getElementById("x").textContent = "hi"
+   │
+   ▼ js_dom.c native (pure C, mario object manipulation)
+   js_dom_callbacks_t.get_element_by_id / el_set_text   ← callback table
+   │
+   ▼ EWebJs.cc: jsGetElementById / jsElSetText (engine static members)
+   litehtml::document / element (engine thread, the same tree)
+   │
+   ▼ jsMarkLayoutDirty() → mark dirty → engine relayout → repaint a new frame
+```
+
+## 7.1 Registration Order & Shared Context
+
+The registration order in `initJsVm()` is **mandatory** (later bridges look up classes and global objects registered by earlier ones):
+
+```
+vm_init(vm, reg_all_natives)      // mario builtin classes (Object/Array/Console/...)
+js_register_dom_natives(vm, ctx, &dom_cb)   // Document/Element + window/document globals
+registerCanvasNatives(vm)                   // attach getContext to the Element class
+js_register_event_natives(vm)               // Event/EventTarget + on* properties
 js_register_web_natives(vm, &web_cb)        // location/navigator/storage/XHR...
 ```
 
-四个桥共享**同一个嵌入者上下文** `ctx`（即 `EWebEngine*`）：DOM 桥最先注册并保存它，其余桥通过 `js_dom_ctx(vm)` 取回，避免重复穿线。字符串返回值一律 `mario_malloc()` 分配、桥用完 `mario_free()`——契约写在每个头的注释里。
+The four bridges share **the same embedder context** `ctx` (i.e. `EWebEngine*`): the DOM bridge registers first and saves it, the other bridges retrieve it via `js_dom_ctx(vm)`, avoiding repeated threading. String return values are always allocated with `mario_malloc()` and freed by the bridge with `mario_free()` after use — the contract is written in each header's comments.
 
-## 7.2 js_dom：Document / Element 桥
+## 7.2 js_dom: The Document / Element Bridge
 
-`js_dom.h` 的 `js_dom_callbacks_t` 是 DOM 能力的全集（节选）：
+`js_dom.h`'s `js_dom_callbacks_t` is the full set of DOM capabilities (excerpt):
 
-| 回调 | 服务的 JS API |
+| Callback | Serves the JS API |
 | --- | --- |
-| `alert` / `document_write` | `alert()`、`document.write/writeln` |
-| `get_title`/`set_title`/`get_url` | `document.title`、`window.location.href` 读 |
+| `alert` / `document_write` | `alert()`, `document.write/writeln` |
+| `get_title`/`set_title`/`get_url` | `document.title`, reading `window.location.href` |
 | `get_element_by_id` | `document.getElementById` |
-| `el_get/set_text`、`el_get/set_html`、`el_get/set_attr`、`el_get_tag`、`el_remove_attr` | `textContent/innerText/innerHTML`、属性族、`tagName` |
-| `el_is_live` | 句柄活性门（见 6.6） |
+| `el_get/set_text`, `el_get/set_html`, `el_get/set_attr`, `el_get_tag`, `el_remove_attr` | `textContent/innerText/innerHTML`, the attribute family, `tagName` |
+| `el_is_live` | the handle-liveness gate (see 6.6) |
 | `get_root`/`get_body`/`get_head` | `documentElement/body/head` |
-| `query_all` | `querySelector(All)`、`getElementsBy*`、`matches/closest`（skip/max 分页协议，一次最多 `JS_DOM_QUERY_CHUNK=32`） |
+| `query_all` | `querySelector(All)`, `getElementsBy*`, `matches/closest` (skip/max paging protocol, at most `JS_DOM_QUERY_CHUNK=32` at a time) |
 | `create_element`/`create_text_node` | `document.createElement/createTextNode` |
-| `el_parent/child_count/child/is_tag` | 树遍历（`children` vs `childNodes` 靠 is_tag 区分） |
-| `el_append_child/insert_before/remove_child` | 树的增删（布局失效由引擎负责） |
-| `el_get_rect`/`el_get_style`/`el_focus`/`el_scroll_into_view` | 几何、计算样式、焦点 |
+| `el_parent/child_count/child/is_tag` | tree traversal (`children` vs `childNodes` distinguished by is_tag) |
+| `el_append_child/insert_before/remove_child` | tree add/remove (layout invalidation is the engine's job) |
+| `el_get_rect`/`el_get_style`/`el_focus`/`el_scroll_into_view` | geometry, computed style, focus |
 
-**元素包装缓存**：桥为每个元素句柄缓存一个 JS 包装对象（同一节点多次查到同一对象）；文档重建时必须 `js_dom_reset_element_cache()`，否则包装里是指向已释放内存的句柄。
+**Element wrapper cache**: the bridge caches a JS wrapper object per element handle (the same node queried multiple times yields the same object); on document rebuild `js_dom_reset_element_cache()` is mandatory, otherwise a wrapper holds a handle to freed memory.
 
-**定时器**：`setTimeout/setInterval/requestAnimationFrame` 由桥内的定时器表实现，桥本身不带时钟——引擎每拍把 `tic_ms()` 传进 `js_dom_poll_timers(vm, now_ms)`，桥按增量触发到期回调并返回触发个数（>0 引擎就标脏重绘）。
+**Timers**: `setTimeout/setInterval/requestAnimationFrame` are implemented by the bridge's internal timer table; the bridge itself carries no clock — the engine passes `tic_ms()` into `js_dom_poll_timers(vm, now_ms)` each beat, and the bridge fires due callbacks by increment and returns the count fired (>0 and the engine marks dirty and repaints).
 
-**document.write**：write 内容先累积在桥内缓冲，引擎在脚本退出后用 `js_dom_take_write_buffer()` 取走并重解析（见 6.5）。
+**document.write**: write content first accumulates in the bridge's buffer; after the script exits the engine takes it via `js_dom_take_write_buffer()` and reparses (see 6.5).
 
-## 7.3 js_event：Event / EventTarget 桥
+## 7.3 js_event: The Event / EventTarget Bridge
 
-`js_event.h` 提供完整的事件模型：`Event/CustomEvent/MouseEvent/KeyboardEvent` 构造器、全字段（`clientX/pageX/screenX/offsetX/button/buttons/keyCode/mods...`）、`preventDefault/stop(Immediate)Propagation`、以及 **捕获→目标→冒泡**的完整传播。`addEventListener` 支持 capture 与 once；on\* 属性（`onclick` 等）在 Element/Document/window 上都可赋值；HTML 内联属性（`<div onclick="...">`）按需编译并以 `this`=元素、`event` 绑定执行。
+`js_event.h` provides the full event model: `Event/CustomEvent/MouseEvent/KeyboardEvent` constructors, all fields (`clientX/pageX/screenX/offsetX/button/buttons/keyCode/mods...`), `preventDefault/stop(Immediate)Propagation`, and full **capture→target→bubble** propagation. `addEventListener` supports capture and once; on\* properties (`onclick`, etc.) can be assigned on Element/Document/window; HTML inline attributes (`<div onclick="...">`) are compiled on demand and run with `this`=element and `event` bound.
 
-**输入事件的完整路径**（引擎侧 `jsDispatchMouseEvent()`）：
+**The full path of an input event** (engine side `jsDispatchMouseEvent()`):
 
 ```
-UI 线程: ewebview_post_event(EWEB_MOUSE_DOWN, LEFT, cx, cy)
-   │  ECMD_INPUT 入队
-   ▼ 引擎线程
-EWEB_MOUSE_* → "mousedown/mouseup/click/dblclick/mousemove"（wheel 无 DOM 事件）
-EWEB_BUTTON_* → DOM button（0 左 / 1 中 / 2 右）
+UI thread: ewebview_post_event(EWEB_MOUSE_DOWN, LEFT, cx, cy)
+   │  ECMD_INPUT enqueued
+   ▼ engine thread
+EWEB_MOUSE_* → "mousedown/mouseup/click/dblclick/mousemove" (wheel has no DOM event)
+EWEB_BUTTON_* → DOM button (0 left / 1 middle / 2 right)
    │
-   ▼ 命中测试（文档坐标 = client + 引擎滚动偏移；fixed 元素用 client 对）
+   ▼ hit test (document coords = client + engine scroll offset; fixed elements use client coords)
 root->get_element_by_point(cx+scrollX, cy+scrollY, cx, cy)
    │
-   ▼ hover 跟踪：目标变了先 mouseout 旧元素再 mouseover 新元素
-js_event_dispatch_mouse(vm, target, type, ...)  ← 全传播在桥内完成
+   ▼ hover tracking: if the target changed, mouseout the old element first, then mouseover the new
+js_event_dispatch_mouse(vm, target, type, ...)  ← full propagation happens inside the bridge
    │
-   ▼ 返回 false（某监听器 preventDefault）→ ECMD_INPUT 处理方跳过默认动作
+   ▼ returns false (some listener called preventDefault) → the ECMD_INPUT handler skips the default action
 ```
 
-**链接点击**（`handleAnchorClick`，引擎线程）：
+**Link clicks** (`handleAnchorClick`, engine thread):
 
-1. **8px 抖动门限**：按下与抬起位移超过 8px 视为拖滚而不是点击，不导航；
-2. 命中测试用**可见页** `m_doc`（用户点的是屏幕上的东西，不是构建中的页）；
-3. 从命中元素**向上走到最近的 `<a href>`**（命中的通常是锚里的文本节点）；
-4. `container->on_anchor_click(href)` → 引擎记 `m_jsPendingNav` 并置构建中止 → 引擎循环第 6 步 `jsRunPendingNavigation()` 真正跳转。脚本里 `location.href = ...` 也汇到同一个待导航槽。
+1. **8px jitter threshold**: if the displacement between press and release exceeds 8px it is treated as a drag-scroll rather than a click, and no navigation happens;
+2. hit testing uses the **visible page** `m_doc` (the user clicks what is on screen, not the page under construction);
+3. from the hit element, **walk up to the nearest `<a href>`** (the hit is usually a text node inside the anchor);
+4. `container->on_anchor_click(href)` → the engine records `m_jsPendingNav` and sets build-abort → step 6 of the engine loop, `jsRunPendingNavigation()`, performs the actual jump. A script's `location.href = ...` also funnels into the same pending-navigation slot.
 
-事件回调跑在引擎线程的 VM 里，因此**不能就地拆页**——导航、滚动都记为 pending，由主循环在脚本退绕后执行。
+Event callbacks run in the VM on the engine thread, so they **cannot tear down the page in place** — navigation and scrolling are both recorded as pending and executed by the main loop after the script unwinds.
 
-## 7.4 js_web：BOM（window 上的其他一切）
+## 7.4 js_web: The BOM (Everything Else on window)
 
-`js_web.h` 覆盖页面对 `window` 的全部日常期待，回调表对应关系：
+`js_web.h` covers all of a page's everyday expectations of `window`; the callback-table correspondence:
 
-| 回调 | JS 表面 |
+| Callback | JS surface |
 | --- | --- |
-| `confirm`/`prompt` | `confirm()`（非阻塞，默认 cancel）/`prompt()`（默认 null） |
-| `get_viewport`/`get_screen` | `innerWidth/outerWidth`、`screen.width/colorDepth/orientation` |
-| `get_scroll`/`scroll_to` | `scrollX/pageXOffset`、`scrollTo/scrollBy` |
-| `navigate`/`reload`/`history_*` | `location.assign/href=`、`history.back/go/length` |
-| `get_user_agent`/`get_language`/`get_platform` | `navigator.*`（NULL 时用内建默认，特性探测脚本不会抛） |
-| `get_cookie`/`set_cookie` | `document.cookie`（接 CookieJar，第 9 章） |
-| `storage_load`/`storage_save` | `localStorage/sessionStorage` 持久化（长度前缀二进制安全 blob） |
-| `http_request` | **同步** XHR 与 `fetch()`（Promise 包在同一回调上）；**ewebview 引擎把它留 NULL**——同步阻塞会与异步任务队列死锁，所有请求报告网络错误（见 9.6） |
+| `confirm`/`prompt` | `confirm()` (non-blocking, defaults to cancel) / `prompt()` (defaults to null) |
+| `get_viewport`/`get_screen` | `innerWidth/outerWidth`, `screen.width/colorDepth/orientation` |
+| `get_scroll`/`scroll_to` | `scrollX/pageXOffset`, `scrollTo/scrollBy` |
+| `navigate`/`reload`/`history_*` | `location.assign/href=`, `history.back/go/length` |
+| `get_user_agent`/`get_language`/`get_platform` | `navigator.*` (built-in defaults when NULL, so feature-detection scripts don't throw) |
+| `get_cookie`/`set_cookie` | `document.cookie` (connects to the CookieJar, Ch. 9) |
+| `storage_load`/`storage_save` | `localStorage/sessionStorage` persistence (length-prefixed binary-safe blob) |
+| `http_request` | **synchronous** XHR and `fetch()` (the Promise wraps the same callback); **the ewebview engine leaves it NULL** — synchronous blocking would deadlock with the async task queue, so all requests report a network error (see 9.6) |
 
-引擎侧补充的状态：storage 的两个 blob（`m_jsLocalStorage` / `m_jsSessionStorage`）**故意比 VM 活得久**（VM 每次导航重建，storage 不丢）；`scrollTo` 记 `m_jsScrollPending` 由主循环执行；`alert()` 文本经 `EUET_DIALOG` 送到 UI 的状态栏，**永不阻塞**等模态。
+Engine-side supplementary state: the two storage blobs (`m_jsLocalStorage` / `m_jsSessionStorage`) **deliberately outlive the VM** (the VM is rebuilt every navigation, storage is not lost); `scrollTo` records `m_jsScrollPending` executed by the main loop; `alert()` text is sent via `EUET_DIALOG` to the UI's status bar and **never blocks** waiting for a modal.
 
-## 7.5 js_canvas：Canvas 2D 桥
+## 7.5 js_canvas: The Canvas 2D Bridge
 
-`js_canvas.h` 的 `js_canvas_callbacks_t` 把 `CanvasRenderingContext2D` 的**全部状态与几何**（CTM、路径、弧线/贝塞尔细分、扫描线填充、虚线、渐变、阴影）留在桥内，只把最终图元以设备坐标发给引擎：`fill_rect`、`draw_line`、`fill_circle`、`arc`、`round`、`stroke_quadratic/bezier`、`set/get_pixel`、`blit`、`draw_text`、`set_clip`。详细见第 8 章。
+`js_canvas.h`'s `js_canvas_callbacks_t` keeps **all the state and geometry** of `CanvasRenderingContext2D` (CTM, paths, arc/bezier subdivision, scanline fill, dashes, gradients, shadows) inside the bridge, sending only the final primitives to the engine in device coordinates: `fill_rect`, `draw_line`, `fill_circle`, `arc`, `round`, `stroke_quadratic/bezier`, `set/get_pixel`, `blit`, `draw_text`, `set_clip`. See Ch. 8 for details.
 
-## 7.6 桥的渐进采用与降级
+## 7.6 Progressive Adoption & Degradation of Bridges
 
-每张表的**每个回调都是 OPTIONAL**：NULL 回调让对应 API 按"缺失特性"的方式退化（返回 null/""/0/false）而不是崩溃。`js_web` 甚至允许整表为 NULL——API 照样安装、全部报默认值，所以探测型脚本（`if (window.X) ...`）不会抛异常。这使得新平台的桥也可以增量点亮（第 10 章的移植顺序同理）。
+**Every callback in every table is OPTIONAL**: a NULL callback makes the corresponding API degrade as a "missing feature" (returning null/""/0/false) rather than crash. `js_web` even allows the whole table to be NULL — the APIs are still installed and all report default values, so detection-style scripts (`if (window.X) ...`) don't throw. This lets a new platform's bridges also light up incrementally (the same as the porting order in Ch. 10).
 
-## 7.7 已知留白
+## 7.7 Known Gaps
 
-- `window.postMessage()` 接受调用但无操作（无 iframe/worker/popup）；
-- `globalThis` 别名 `window`，与 VM 真正的全局（`vm->root`）不是同一对象——读全局可以，经它新建全局对裸标识符不可见；
-- `performance.mark()/measure()` 不保留时间线；
-- `crypto.getRandomValues()` 用单调时钟播种，只能做 id，不能做密钥；
-- 桥的 XHR 契约恒同步（`open()` 的 async 参数被忽略），`fetch` 的 Promise 在其上封装；而 ewebview 引擎未实现 `http_request` 回调，XHR/`fetch` 当前**总是以网络错误告终**（XHR `status 0` / fetch rejected），不抛异常（见 9.6）。
+- `window.postMessage()` accepts the call but does nothing (no iframe/worker/popup);
+- `globalThis` aliases `window`, not the VM's true global (`vm->root`) — reading globals works, but globals created through it are invisible to bare identifiers;
+- `performance.mark()/measure()` keep no timeline;
+- `crypto.getRandomValues()` is seeded from the monotonic clock, good only for ids, not keys;
+- the bridge's XHR contract is always synchronous (`open()`'s async parameter is ignored), with `fetch`'s Promise wrapped on top; and the ewebview engine does not implement the `http_request` callback, so XHR/`fetch` currently **always end in a network error** (XHR `status 0` / fetch rejected) without throwing (see 9.6).

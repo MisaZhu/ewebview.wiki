@@ -1,97 +1,101 @@
-# 第 6 章 · JavaScript：mario VM 集成与脚本调度
+# Chapter 6 · JavaScript: mario VM Integration & Script Scheduling
 
-ewebview 的 JS 由 **mario VM**（`mario_js/` 子模块，纯 C 字节码虚拟机 + JS 前端）执行。litehtml 本身没有脚本能力，所以引擎在 HTML 进解析器之前先把 `<script>` 剥出来，再按页面生命周期分阶段喂给 VM。本章讲 VM 的生命周期、脚本调度时机、看门狗与 document.write 重解析。
+> Language: **English** | [中文](06-js-vm.zh)
 
-mario VM 自身的内部设计（字节码、编译器、GC）有独立文档：[mario_js/docs/wiki/](https://github.com/misazhu/mario_js)，本章只讲"引擎怎么用它"。
+ewebview's JS is executed by the **mario VM** (the `mario_js/` submodule, a pure-C bytecode virtual machine + JS frontend). litehtml itself has no scripting capability, so the engine strips `<script>` out of the HTML before it enters the parser, then feeds it to the VM in stages across the page lifecycle. This chapter covers the VM lifecycle, script-scheduling timing, the watchdog, and document.write reparsing.
 
-## 6.1 脚本抽取：解析前剥离 `<script>`
+The mario VM's own internal design (bytecode, compiler, GC) has separate documentation: [mario_js/docs/wiki/](https://github.com/misazhu/ewebview/blob/main/mario_js/docs/wiki/README.md); this chapter only covers "how the engine uses it".
 
-`ewebview.cc` 的 `extract_scripts(html, &scripts, &has_inline_handlers)`：
+## 6.1 Script Extraction: Stripping `<script>` Before Parsing
 
-- 扫描全文，把每个 `<script>...</script>` 块从 HTML 里**删掉**，内联脚本体按文档序追加到 `scripts` 列表；
-- `<script src="...">` **外链脚本直接丢弃**（当前不支持外部脚本的下载执行）；
-- `type` 存在且不含 `javascript`（如 `application/json`、`module`）的块跳过，不执行；
-- 标签匹配大小写不敏感；
-- 同时报告页面是否带**内联事件属性**（`onclick="..."` 等）——即使没有 `<script>` 块，带内联事件的页面也需要 VM。
+`extract_scripts(html, &scripts, &script_srcs, &has_inline_handlers)` in `ewebview.cc`:
 
-为什么解析前剥离：litehtml 不认识 JS，`el_script` 会留下一段什么都不渲染的文本；而脚本的执行时机（文档建成后）与解析时机必须分开。
+- Scans the whole text and **removes** each `<script>...</script>` block from the HTML (litehtml does not know JS; `el_script` would leave a piece of text that renders as nothing);
+- **Inline scripts**: a non-empty script body is appended to `scripts` in document order, with the corresponding `script_srcs` position left as an empty string;
+- **External scripts** `<script src="...">`: **now supported** — an empty-body slot is appended to `scripts` and its `src` to `script_srcs` (the two arrays are equal length); the caller resolves it to an absolute URL then queues an `EWEB_TASK_SCRIPT` download, filling the slot back once it arrives (see 6.3);
+- Blocks whose `type` exists and does not contain `javascript` (e.g. `application/json`, `module`) are skipped, not executed;
+- Attribute names are case-insensitive, values case-sensitive (URLs are case-sensitive); `src=` only matches the full attribute name, so `data-src=`/`srcset=` are not mis-matched;
+- It also reports whether the page carries **inline event attributes** (`onclick="..."`, etc.) — even without a `<script>` block, a page with inline events still needs the VM.
 
-## 6.2 VM 生命周期
+Why strip before parsing: the script execution timing (after the document is built) must be separated from the parse timing.
 
-**创建（`initJsVm()`，惰性）**——页面同时满足"JS 开启 + 有脚本或有内联事件"才建 VM。纯标记页面永远不付 VM 的内存：
+## 6.2 VM Lifecycle
+
+**Creation (`initJsVm()`, lazy)** — the VM is built only when the page satisfies both "JS enabled + has scripts or has inline events". A purely markup page never pays the VM's memory cost:
 
 ```
-vm_new(js_compile, ...)          // 编译器函数指针挂进 VM
-vm_init(vm, reg_all_natives, ..) // 装内建类：Object/Array/String/Console/...
-vm->step_interval = 32768        // 每 32768 条指令回调一次 step 钩子
-vm->on_step       = jsVmStepHook // 看门狗 + 中止检查（见 6.4）
-js_register_dom_natives(vm, this, &cb)   // 四套桥按序注册（第 7 章）
+vm_new(js_compile, ...)          // hook the compiler function pointer into the VM
+vm_init(vm, reg_all_natives, ..) // install builtin classes: Object/Array/String/Console/...
+vm->step_interval = 32768        // call the step hook once every 32768 instructions
+vm->on_step       = jsVmStepHook // watchdog + abort check (see 6.4)
+js_register_dom_natives(vm, this, &cb)   // the four bridges register in order (Ch. 7)
 registerCanvasNatives(vm)
 registerEventNatives(vm)
 registerWebNatives(vm)
 ```
 
-**mario 的平台钩子**是三个进程级函数指针：`_platform_malloc` / `_platform_free` / `_platform_out`。引擎把它们接到 libc malloc/free 与 port 的 `sys.log`（JS `console.log` 由此以 `[js]` 前缀输出）。因为 `_platform_out` 没有 ud 参数，引擎用一个文件级静态指针指向"最后跑过 VM 的那个引擎"的日志钩子——单浏览器场景下这是正确的作用域。
+**mario's platform hooks** are three process-level function pointers: `_platform_malloc` / `_platform_free` / `_platform_out`. The engine wires them to libc malloc/free and the port's `sys.log` (JS `console.log` thereby outputs with a `[js]` prefix). Because `_platform_out` has no ud parameter, the engine uses a file-level static pointer to the log hook of "the engine that last ran the VM" — the correct scope for a single-browser scenario.
 
-**销毁**：`vm_close()` 释放 VM 及其一切对象。每次导航（换页）都会重建 VM——页面之间的 JS 全局态**不**延续（延续的是 Cookie 与 localStorage，见第 9 章）。
+**Destruction**: `vm_close()` frees the VM and all its objects. Every navigation (page change) rebuilds the VM — JS global state does **not** persist between pages (what persists is cookies and localStorage, see Ch. 9).
 
-## 6.3 脚本调度的时机与次序
+## 6.3 Script-Scheduling Timing & Order
 
 ```
-CREATE_DOC ──► (可能 document.write?) ──是──► RUN_JS（先跑，见第 4 章 4.5A）
-                    │否                            │ document.write 输出拼回 HTML
-                    ▼                              ▼ 重回 CREATE_DOC（上限 8 次）
-              RENDER_DOC → SWAP_DOC（先上屏）
+CREATE_DOC ──► (might document.write?) ──yes──► RUN_JS (run first, see Ch. 4, 4.5A)
+                    │no                              │ document.write output spliced back into HTML
+                    ▼                                ▼ back to CREATE_DOC (capped at 8)
+              RENDER_DOC → SWAP_DOC (on screen first)
                     │
-                    ▼ RUN_JS（渐进，4.5B）：每轮引擎循环跑一个脚本
-              全部跑完 → jsFireLoadEvents() → IDLE
+                    ▼ RUN_JS (progressive, 4.5B): one script per engine-loop round
+              all done → jsFireLoadEvents() → IDLE
 ```
 
-- **多脚本共享全局**：`vm_load_run()` 把当前脚本的字节码接在前一个之后执行，全局量存于 `vm->root`——与浏览器里多个 `<script>` 块共享一个全局作用域一致；
-- **渐进可见**：post-swap 模式下脚本的 DOM 修改经 `jsProgressiveFlush()` 中途重排重绘（间隔自适应：上次 flush 耗时 ×3，夹在 200~1500ms）；
-- **load 事件最后发**：`DOMContentLoaded` → document/window `load` → `<body onload>`，保证监听器看到的是布局完毕、已上屏的文档；
-- **存活期**：之后脚本的入口只剩两类——定时器（引擎循环第 7 步 `jsPollTimers()` → `js_dom_poll_timers(vm, ticMs())`）与输入事件（`jsDispatchMouseEvent()`，第 7 章）。
+- **Multiple scripts share the global scope**: `vm_load_run()` executes the current script's bytecode appended after the previous one, with globals stored in `vm->root` — consistent with multiple `<script>` blocks in a browser sharing one global scope;
+- **External/dynamic scripts run in the same order**: the three equal-length arrays `m_jsScripts` / `m_jsScriptSrcs` / `m_jsScriptDone` describe the ordered script slots. An external slot has `done=0` until its `EWEB_TASK_SCRIPT` result arrives; when `runNextPageScript()` meets it, it returns "still running" without busy-waiting (the engine parks on the 4ms beat and wakes immediately when `pushResult` arrives), thus executing strictly in document order; scripts dynamically inserted while a script runs via `createElement('script')+appendChild` go through `jsDynamicScriptInserted()` to append a new slot (external ones also use `EWEB_TASK_SCRIPT`) and re-arm the run;
+- **Progressive visibility**: in post-swap mode, a script's DOM modifications are relayouted and repainted mid-run via `jsProgressiveFlush()` (adaptive interval: previous flush cost ×3, clamped to 200~1500ms);
+- **load events fire last**: `DOMContentLoaded` → document/window `load` → `<body onload>`, ensuring listeners see a laid-out, on-screen document;
+- **Live phase**: thereafter a script's entry points are only two kinds — timers (step 7 of the engine loop, `jsPollTimers()` → `js_dom_poll_timers(vm, ticMs())`) and input events (`jsDispatchMouseEvent()`, Ch. 7).
 
-脚本**操作哪份文档**由 `jsActiveDoc()` 决定：构建期是 `m_buildDoc`，上屏后是 `m_doc`。`BUILD_SWAP_DOC` 把同一个 document 对象移交，所以脚本持有的元素句柄跨交换不失效。
+**Which document** a script operates on is decided by `jsActiveDoc()`: `m_buildDoc` during construction, `m_doc` after it is on screen. `BUILD_SWAP_DOC` hands off the same document object, so element handles held by scripts stay valid across the swap.
 
-## 6.4 运行预算看门狗
+## 6.4 The Run-Budget Watchdog
 
-脚本死循环不能锁死浏览器。三级防护：
+A script infinite loop must not lock up the browser. Three levels of protection:
 
-1. **step 钩子**：VM 每执行 32768 条指令回调 `jsOnVmStep()`；
-2. **运行预算**：单次 VM 运行（一段页面脚本、一次定时器回调、一个事件处理）超过 `kJsRunBudgetMs = 10000ms` → 置 `vm->terminated = true`，VM 全线退绕；
-3. **计数淘汰**：`jsVmExit()` 发现这次运行是被看门狗终止的，`m_jsAbortCount++`；累计 `kJsRunAbortMax = 3` 次 → `m_jsPageDisabled = true`，**本页 JS 被整体关停**直到下次导航。
+1. **step hook**: the VM calls `jsOnVmStep()` every 32768 instructions;
+2. **run budget**: a single VM run (a page script, a timer callback, an event handler) exceeding `kJsRunBudgetMs = 10000ms` → sets `vm->terminated = true`, and the VM unwinds throughout;
+3. **counting elimination**: `jsVmExit()` finds this run was terminated by the watchdog, `m_jsAbortCount++`; after `kJsRunAbortMax = 3` accumulated → `m_jsPageDisabled = true`, **this page's JS is shut off entirely** until the next navigation.
 
-**代计数防误伤**：`jsVmEnter()` 快照 `m_buildAbortGen`。如果一次运行的终止是因为用户点了停止/后退（代计数在运行期间变了），这次终止**不计**违规——只有货真价实的超时才计。`jsVmExit()` 还会做 `vm_terminate()` 清理退绕留下的操作数/作用域残帧，让 VM 能服务下一个回调。
+**Generation counting prevents false positives**: `jsVmEnter()` snapshots `m_buildAbortGen`. If a run's termination is because the user clicked stop/back (the generation counter changed during the run), that termination is **not** counted as a violation — only a genuine timeout counts. `jsVmExit()` also does `vm_terminate()` to clean up the operand/scope residual frames left by the unwind, so the VM can serve the next callback.
 
-## 6.5 document.write：重解析与状态存活
+## 6.5 document.write: Reparsing & State Survival
 
-`document.write()` 在现代引擎里是解析器插入点语义；ewebview 用**整页重解析**近似：
+`document.write()` in a modern engine is parser-insertion-point semantics; ewebview approximates it with **whole-page reparsing**:
 
-1. js_dom 桥把脚本的 write 内容累积进缓冲区，`js_dom_take_write_buffer()` 排出；
-2. `applyJsWriteBuffer()` 把内容**插到 `</body>` 之前**（没有则追加到尾部）；
-3. 重解析上限 `kJsMaxReparse = 8`；重建时**清空脚本列表**防止死循环；
-4. 重建文档前 `jsInvalidateHandles()`：`js_event_clear_listeners` + `js_dom_reset_element_cache`——旧树死了，句柄缓存与监听器不能留；
-5. VM 本身**不重建**——它要重跑拼回页面的全部脚本，全局从头再来；
-6. **mutation 日志**（`m_jsMutations`）：脚本对 DOM 的写（文本/属性/标题三类）都记一条 `(kind, id, name, value)`，同 key 新值覆盖旧值；新文档建成时 `replayJsMutations()` 按元素 id 重放——于是 `document.getElementById('x').textContent = ...` 之后接 `document.write` 的页面，重解析后改动还在。
+1. the js_dom bridge accumulates the script's write content into a buffer, drained by `js_dom_take_write_buffer()`;
+2. `applyJsWriteBuffer()` **inserts the content before `</body>`** (appending to the end if there is none);
+3. reparse cap `kJsMaxReparse = 8`; on rebuild the **script list is cleared** to prevent infinite loops;
+4. before rebuilding the document, `jsInvalidateHandles()`: `js_event_clear_listeners` + `js_dom_reset_element_cache` — the old tree is dead, so the handle cache and listeners must not remain;
+5. the VM itself is **not rebuilt** — it needs to re-run all the scripts of the spliced-back page, with globals starting over;
+6. **mutation log** (`m_jsMutations`): a script's DOM writes (text/attribute/title, three kinds) each record a `(kind, id, name, value)`, a new value for the same key overwriting the old; when the new document is built, `replayJsMutations()` replays them by element id — so a page doing `document.getElementById('x').textContent = ...` followed by `document.write` still has its change after reparsing.
 
-## 6.6 元素句柄的活性管理
+## 6.6 Element-Handle Liveness Management
 
-JS 侧的元素句柄是裸 `litehtml::element*`。脚本可能比节点活得久（节点被 `innerHTML` 赋值或 `removeChild` 摘掉了），防线有两道：
+A JS-side element handle is a raw `litehtml::element*`. A script may outlive a node (the node was detached by an `innerHTML` assignment or `removeChild`); there are two lines of defense:
 
-- **`el_is_live` 回调**（js_dom 桥）：每次从 JS 包装还原句柄前检查活性标记；
-- **`sys.ptr_sane`**（可选移植钩子，EwokOS 是 `ewok_ptr_in_heap`）：在读活性标记之前先做一次**不解引用**的堆内指针合理性检查——挡掉伪造句柄。
+- **`el_is_live` callback** (js_dom bridge): checks the liveness flag before restoring a handle from a JS wrapper each time;
+- **`sys.ptr_sane`** (an optional porting hook, `ewok_ptr_in_heap` on EwokOS): before reading the liveness flag, does a **non-dereferencing** heap-pointer sanity check — blocking forged handles.
 
-被 `removeChild`/`innerHTML` 摘下的子树不立即删除，而是**泊进 `m_jsDetached`**（脚本可能还持有指向它们的句柄或监听器），页面销毁时由 `jsFreeDetachedNodes()` 统一释放；若脚本把节点重新插回树（`appendChild`），它会先从停泊列表摘除（`js_unpark`）。
+A subtree detached by `removeChild`/`innerHTML` is not deleted immediately but **parked into `m_jsDetached`** (a script may still hold handles or listeners pointing at them), freed uniformly by `jsFreeDetachedNodes()` when the page is destroyed; if a script re-inserts a node into the tree (`appendChild`), it is first removed from the parking list (`js_unpark`).
 
-`innerHTML` 的 setter 用**标签剥离**近似（litehtml 没有 HTML 片段解析器）：只保留文本内容，替换为单个 `el_text` 子节点。
+The `innerHTML` setter approximates with **tag stripping** (litehtml has no HTML-fragment parser): it keeps only the text content, replacing it with a single `el_text` child node.
 
-## 6.7 JS 侧能力速查
+## 6.7 JS-Side Capability Quick Reference
 
-- **语言**：ES5 全部 + ES6+ 大量特性（class、箭头函数、let/const、模板串、Promise、Proxy、TypedArray、BigInt、RegExp……详见 mario_js 文档第 11 章）；
-- **DOM**：getElementById/querySelector(All)/getElementsBy*、createElement/TextNode、树遍历与增删、textContent/innerText/innerHTML、属性与 classList、style 读写、offsetX/clientX/getBoundingClientRect、focus/scrollIntoView；
-- **Event**：完整捕获→目标→冒泡传播、`addEventListener`（capture/once）、`dispatchEvent`、on* 属性、内联 on\* 属性按需编译执行；
-- **BOM**：location/history/navigator/screen/performance、localStorage/sessionStorage、document.cookie、同步 XHR 与 fetch、atob/btoa、crypto.getRandomValues；
-- **Canvas**：完整 CanvasRenderingContext2D + Path2D + ImageData（第 8 章）。
+- **Language**: all of ES5 + a large set of ES6+ features (class, arrow functions, let/const, template strings, Promise, Proxy, TypedArray, BigInt, RegExp… see the mario_js docs Ch. 11 for details);
+- **DOM**: getElementById/querySelector(All)/getElementsBy*, createElement/TextNode, tree traversal and add/remove, textContent/innerText/innerHTML, attributes and classList, style read/write, offsetX/clientX/getBoundingClientRect, focus/scrollIntoView;
+- **Event**: full capture→target→bubble propagation, `addEventListener` (capture/once), `dispatchEvent`, on* properties, inline on\* attributes compiled and run on demand;
+- **BOM**: location/history/navigator/screen/performance, localStorage/sessionStorage, document.cookie, synchronous XHR and fetch, atob/btoa, crypto.getRandomValues;
+- **Canvas**: full CanvasRenderingContext2D + Path2D + ImageData (Ch. 8).
 
-已知留白（js_web.h 头部"Known gaps"）：`postMessage` 空操作；`globalThis` 别名 `window` 而非 VM 全局；`performance.mark/measure` 不存时间线；`crypto.getRandomValues` 用单调时钟播种（只能做 id）；XHR 永远同步。
+Known gaps (the "Known gaps" header of js_web.h): `postMessage` is a no-op; `globalThis` aliases `window` rather than the VM global; `performance.mark/measure` store no timeline; `crypto.getRandomValues` is seeded from the monotonic clock (good only for ids); XHR is always synchronous.

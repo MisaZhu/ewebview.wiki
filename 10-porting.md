@@ -1,109 +1,119 @@
-# 第 10 章 · 平台移植指南
+# Chapter 10 · Platform Porting Guide
 
-ewebview 核心不认识任何操作系统：它只把页面渲染进一块抽象的 ARGB8888 内存画布（`eweb_surface_t`），一切平台能力经 **`eweb_port_t`**（`porting/include/ewebview_port.h`）注入。移植一个平台 = 填六张回调表。本章逐表讲契约，再对照参考移植 `porting/src/ewokos/port_ewokos.c` 给出落地步骤。
+> Language: **English** | [中文](10-porting.zh)
 
-## 10.1 移植层的设计规则
+The ewebview core knows no operating system: it only renders pages into an abstract ARGB8888 in-memory canvas (`eweb_surface_t`), with all platform capabilities injected via **`eweb_port_t`** (`porting/include/ewebview_port.h`). Porting a platform = filling six callback tables. This chapter explains each table's contract, then gives landing steps against the reference port `porting/src/ewokos/port_ewokos.c`.
 
-- **`eweb_port_t` 是六张表的值包**：`gfx / font / image / net / clock / sys`，`ewebview_create()` 时**按值拷贝**，调用者随后可以释放自己的副本。
-- **每张表自带 `ud` 指针**，原样回传给每个回调——移植层借此 dispatch 到自己的上下文，核心从不解释它。
-- **不透明句柄**：`eweb_surface_t` / `eweb_font_t` 对核心是不透明的；具体类型由移植自定（EwokOS：`graph_t*` / `font_t*`）。嵌入者若**就是**移植层，可经 `surface_native()` 拿回具体指针做零拷贝上屏（widget++ 就是这么把帧 blit 进窗口的，见第 11 章）。
-- **颜色恒为 `0xAARRGGBB`**，坐标恒为设备像素整数（原型注明 float 的除外）。
-- **每个回调都是 OPTIONAL，除非标注 REQUIRED**：NULL 钩子让对应能力**降级**而不是崩溃——移植可以增量点亮。
+## 10.1 Design Rules of the Porting Layer
 
-## 10.2 六张表总览与线程矩阵
+- **`eweb_port_t` is a value bundle of six tables**: `gfx / font / image / net / clock / sys`, **copied by value** at `ewebview_create()`; the caller may then free its own copy.
+- **Each table carries its own `ud` pointer**, passed back verbatim to every callback — the porting layer uses it to dispatch to its own context; the core never interprets it.
+- **Opaque handles**: `eweb_surface_t` / `eweb_font_t` are opaque to the core; the concrete types are up to the port (EwokOS: `graph_t*` / `font_t*`). If the embedder **is** the porting layer, it can get the concrete pointer back via `surface_native()` for zero-copy on-screen blitting (this is how widget++ blits frames into its window, see Ch. 11).
+- **Colors are always `0xAARRGGBB`**, coordinates are always integer device pixels (except where a prototype notes float).
+- **Every callback is OPTIONAL unless marked REQUIRED**: a NULL hook makes the corresponding capability **degrade** rather than crash — a port can light up incrementally.
 
-| 表 | 调用线程 | REQUIRED 成员 | 整表缺失时 |
+## 10.2 The Six Tables Overview & Threading Matrix
+
+| Table | Calling thread | REQUIRED members | When the whole table is missing |
 | --- | --- | --- | --- |
-| `gfx` | **仅引擎线程** | `surface_new` / `surface_free` / `surface_dims` / `blit` / `blit_fit_alpha` | 无法渲染 |
-| `font` | **仅引擎线程** | `create` / `destroy` / `metrics` / `char_width` / `draw_text` | 无法排版文字 |
-| `image` | **下载线程** | 无（有图片需求才算 REQUIRED） | `<img>`/背景图保持 0×0 |
-| `net` | **仅下载线程** | `request`+`free_response`（http 页）、`read_file`（file 页） | 无网络/本地文件加载 |
-| `clock` | **引擎+下载线程都调** | `tic_ms` | 定时器/去抖/预算全部失灵 |
-| `sys` | 引擎线程 | 无 | 日志丢弃、句柄检查只剩活性标记 |
+| `gfx` | **engine thread only** | `surface_new` / `surface_free` / `surface_dims` / `blit` / `blit_fit_alpha` | cannot render |
+| `font` | **engine thread only** | `create` / `destroy` / `metrics` / `char_width` / `draw_text` | cannot lay out text |
+| `image` | **download thread** | none (only REQUIRED if images are needed) | `<img>`/background images stay 0×0 |
+| `net` | **download thread only** | `request`+`free_response` (http pages), `read_file` (file pages) | no network/local-file loading |
+| `clock` | **called by both engine + download threads** | `tic_ms` | timers/debouncing/budgets all fail |
+| `sys` | engine thread | none | logs discarded, handle checking reduced to the liveness flag |
 
-最小可用集 = **gfx + font + clock**（页面可排版可绘制）；其余按需增量添加。
+The minimum usable set = **gfx + font + clock** (a page can be laid out and painted); the rest is added incrementally as needed.
 
-## 10.3 gfx 表：表面与图元
+## 10.3 The gfx Table: Surfaces & Primitives
 
-**表面生命周期**（REQUIRED）：`surface_new(w,h)` 分配画布（帧池、`<canvas>` 底存、匿名位图都用它）；`surface_free` 必须容忍 NULL；`surface_dims` 供帧池复用前校验尺寸。
+**Surface lifecycle** (REQUIRED): `surface_new(w,h)` allocates a canvas (used by the frame pool, `<canvas>` backing stores, and anonymous bitmaps); `surface_free` must tolerate NULL; `surface_dims` validates size before frame-pool reuse.
 
-**直接像素访问**：`surface_pixels` 返回 `w*h` 的 `uint32_t` 缓冲——Canvas 的 ImageData 读写走这条快路径；**可以返回 NULL**，核心自动退到 `get_pixel`/`set_pixel`。`surface_native` 返回平台原生句柄（核心永不解引用）。
+**Direct pixel access**: `surface_pixels` returns a `uint32_t` buffer of `w*h` — Canvas ImageData reads/writes take this fast path; it **may return NULL**, and the core automatically falls back to `get_pixel`/`set_pixel`. `surface_native` returns the platform's native handle (the core never dereferences it).
 
-**图元分组**：矩形/线（`fill_rect`/`rect`/`line`/`wline`）、圆与弧（`circle`/`fill_circle`/`arc`/`fill_arc`，角度为弧度、自 +x 顺时针）、圆角矩形（`round`/`fill_round`）、曲线描边（`stroke_quadratic`/`stroke_bezier`）、像素（`set_pixel`/`get_pixel`）、位块（`blit` 1:1 拷贝；`blit_fit_alpha` 缩放 + 0..255 透明度混合，背景图与 Canvas 合成都是它）。
+**Primitive groups**: rect/line (`fill_rect`/`rect`/`line`/`wline`), circles and arcs (`circle`/`fill_circle`/`arc`/`fill_arc`, angles in radians, clockwise from +x), rounded rects (`round`/`fill_round`), curve strokes (`stroke_quadratic`/`stroke_bezier`), pixels (`set_pixel`/`get_pixel`), blits (`blit` 1:1 copy; `blit_fit_alpha` scale + 0..255 alpha blend — used by both background images and Canvas compositing).
 
-**曲线细分**（OPTIONAL）：`flatten_quadratic`/`flatten_cubic` 把 de Casteljau 细分结果写成 interleaved float 折线（起点除外），供桥扫描线**填充**曲线（见 8.3）。留 NULL 时核心退化为直弦。`surface_set_clip`/`surface_unset_clip` 是矩形裁剪（`border-radius` 与 Canvas `clip()` 都依赖它）。
+**Curve subdivision** (OPTIONAL): `flatten_quadratic`/`flatten_cubic` write the de Casteljau subdivision result as an interleaved float polyline (excluding the start point), for the bridge to scanline-**fill** curves (see 8.3). Left NULL, the core degrades to a straight chord. `surface_set_clip`/`surface_unset_clip` are rectangular clipping (both `border-radius` and Canvas `clip()` depend on them).
 
-## 10.4 font 表：句柄不含字号
+## 10.4 The font Table: Handles Carry No Size
 
-- `create(family)` 返回字体句柄；**字号不烘焙进句柄**，每次测量/绘制调用都传 `size`——一个句柄服务全部字号。CSS family 只是建议（参考移植无视它，恒 `font_new("system-cn")`）。
-- `metrics(f, size)` 回填 ascent/descent/height/x_height——litehtml 排版的行高全部来自这里。
-- `char_width(f, size, codepoint)`（UTF-32 码点）是**整个排版最热的回调**；引擎侧有 8192 槽字宽缓存兜底（见 5.3），但移植实现本身也应尽量是 O(1) 查表。
-- `text_size`（OPTIONAL）：整串测量；缺省时核心逐码点求和 `char_width`。
-- `draw_text(s, x, y, utf8, f, size, color)`：左上角基线定位。
+- `create(family)` returns a font handle; **size is not baked into the handle**, and every measure/draw call passes `size` — one handle serves all sizes. The CSS family is only a hint (the reference ports ignore it, always `font_new("system-cn")`).
+- `metrics(f, size)` back-fills ascent/descent/height/x_height — all of litehtml's layout line heights come from here.
+- `char_width(f, size, codepoint)` (a UTF-32 code point) is **the hottest callback in all of layout**; the engine side has an 8192-slot char-width cache as a backstop (see 5.3), but the port implementation itself should also be as close to an O(1) table lookup as possible.
+- `text_size` (OPTIONAL): whole-string measurement; when absent the core sums `char_width` per code point.
+- `draw_text(s, x, y, utf8, f, size, color)`: top-left baseline positioning.
 
 ## 10.5 image / net / clock / sys
 
-**image.decode(data, size)**：把 png/jpeg/gif/svg/webp/... 字节解码成**新的** ARGB8888 表面（失败返回 NULL；核心用 `gfx.surface_free` 释放）。它在**下载线程**上跑（纯堆活），不得触碰引擎线程专属状态。
+**image.decode(data, size)**: decodes png/jpeg/gif/svg/webp/... bytes into a **new** ARGB8888 surface (returns NULL on failure; the core frees it with `gfx.surface_free`). It runs on the **download thread** (pure heap work) and must not touch engine-thread-exclusive state.
 
-**net 表**：
+**The net table**:
 
-| 成员 | 契约 |
+| Member | Contract |
 | --- | --- |
-| `request` | 发**一次** http(s) 请求，**不得自动跟随重定向**（核心自己逐跳跟随以重算 Cookie 作用域，见 9.2）。`req_headers` 带着核心为本跳构建的 Cookie 头。收到响应（哪怕 4xx/5xx）返回 true 并填 `resp`；传输层失败返回 false |
-| `free_response` | 释放 `resp` 的 body/headers/native；与 `request` 成对 REQUIRED。响应内存在此调用前一直有效 |
-| `read_file` | `file://`：按绝对路径读文件，返回 **malloc'd** 缓冲（核心 `free()`） |
-| `resolve_resource` | OPTIONAL：移植私有 scheme（EwokOS 的 `res://`）解析成真实路径 |
+| `request` | issues **one** http(s) request and **must not auto-follow redirects** (the core follows hop by hop itself to recompute cookie scope, see 9.2). `req_headers` carries the Cookie header the core built for this hop. Returns true and fills `resp` upon receiving a response (even 4xx/5xx); returns false on a transport-layer failure |
+| `free_response` | frees `resp`'s body/headers/native; REQUIRED paired with `request`. The response memory stays valid until this call |
+| `read_file` | `file://`: reads a file by absolute path, returns a **malloc'd** buffer (the core `free()`s it) |
+| `resolve_resource` | OPTIONAL: resolves a port-private scheme (EwokOS's `res://`) into a real path |
 
-**clock 表**：`tic_ms` 单调毫秒钟（REQUIRED，双线程调用——必须线程安全），驱动 CSS/JS 定时器、布局去抖、VM 预算；`sleep_ms` OPTIONAL（缺省时核心用 pthread 条件变量计时等待）。
+**The clock table**: `tic_ms` is a monotonic millisecond clock (REQUIRED, called by both threads — must be thread-safe), driving CSS/JS timers, layout debouncing, and the VM budget; `sleep_ms` is OPTIONAL (when absent the core uses pthread condition-variable timed waits).
 
-**sys 表**：`ptr_sane` 是**不解引用**的指针堆内合理性检查，JS 桥在读元素活性标记之前先过它（挡伪造句柄，见 6.6）；`log` 输出核心日志行（文本已带 `[js]` 等来源前缀）。
+**The sys table**: `ptr_sane` is a **non-dereferencing** in-heap pointer sanity check that the JS bridges run before reading an element's liveness flag (blocking forged handles, see 6.6); `log` outputs core log lines (the text already carries source prefixes like `[js]`).
 
-## 10.6 参考移植对照：port_ewokos.c
+## 10.6 Reference-Port Comparison: port_ewokos.c vs port_sdl2.c
 
-EwokOS 移植是纯 C99、不足 400 行，结构就是"一组 `ek_*` 静态函数 + `eweb_port_ewokos()` 填表"：
+The repository ships two complete reference ports, both pure C99, both structured as "a set of `ek_*` static functions + `eweb_port_*()` filling the tables":
 
-| HAL 成员 | EwokOS 实现 |
-| --- | --- |
-| gfx.* | `graph_*` 族一一对应（`G(s)`/`SG(g)` 宏做句柄强转；`surface_native` 直接返回 `graph_t*`） |
-| font.* | `font_new("system-cn")` + `font_metrics`/`font_char_width`/`font_draw_text` |
-| image.decode | SVG 嗅探（`ek_looks_like_svg`）→ `graph_image_new_from_data(AUTO)` → WebP 走 `libwebp` 兜底 |
-| net.request | tinyhttpsc/BearSSL；`SetTimeout(10000)` + **`SetMaxRedirections(0)`**（重定向交给核心） |
-| net.read_file | `vfs_readfile` |
-| net.resolve_resource | `x_get_res_name`（`res://`） |
-| clock | `kernel_tic_ms(0)` / `proc_usleep` |
-| sys | `ewok_ptr_in_heap` / `klog` |
+- **`porting/src/ewokos/port_ewokos.c`** (~400 lines): the native EwokOS graphics stack;
+- **`porting/src/sdl2/port_sdl2.c`** (~1400 lines): desktop SDL2, the **default** build's port; it fills more OPTIONAL hooks than the EwokOS port (`surface_pixels`, `flatten_quadratic/cubic`, `text_size`, etc.) and supports HiDPI.
 
-**按需链接**：`port_ewokos.o` 编进 `libewebview.a`，但只有嵌入者真的调用了 `eweb_port_ewokos()` 才会被链接器拉入——外部平台链接 `libewebview.a` 并提供自己的移植时，**完全不会引入** graph/font/tinyhttpsc 符号（Makefile 头部注释即此设计）。
+| HAL member | EwokOS implementation | SDL2 implementation |
+| --- | --- | --- |
+| `eweb_surface_t` | `graph_t*` (plain cast) | `sdl_surf_t{ SDL_Surface(ARGB8888) + SDL_Renderer }` |
+| `eweb_font_t` | `font_t*` | `sdl_font_t{ family + TTF_Font* cached by size }` |
+| gfx.* | the `graph_*` family, one-to-one (`G(s)`/`SG(g)` macros cast; `surface_native` returns `graph_t*`) | `SDL_FillRect`/`SDL_BlitSurface`/`SDL_BlitScaled` + SDL2_gfx primitives (line/box/circle/arc/pie/rounded/bezier) |
+| font.* | `font_new("system-cn")` + `font_metrics`/`font_char_width`/`font_draw_text` | SDL2_ttf (handle carries no size, one `TTF_Font*` cached per size) |
+| image.decode | SVG sniff → `graph_image_new_from_data(AUTO)` → WebP falls back to `libwebp` | `IMG_Load_RW`(SDL2_image) + `ConvertSurfaceFormat(ARGB8888)`, WebP via `libwebp` |
+| net.request | tinyhttpsc/BearSSL; `SetTimeout(10000)` + **`SetMaxRedirections(0)`** | the same tinyhttpsc/BearSSL; likewise **`SetMaxRedirections(0)`** |
+| net.read_file | `vfs_readfile` | standard C `fopen`/`fread` |
+| net.resolve_resource | `x_get_res_name` (`res://`) | `<program-dir>/res/<name>` (via `SDL_GetBasePath`) |
+| clock | `sys_tic_ms(0)` / `proc_usleep` | `clock_gettime(CLOCK_MONOTONIC)` / `SDL_Delay` |
+| sys.log | `klog` | `SDL_Log` |
+| sys.ptr_sane | `ewok_ptr_in_heap` | a non-NULL heuristic (desktops have no cheap heap-membership check; OPTIONAL, the core degrades to trusting only the liveness flag) |
 
-`porting/src/sdl2/` 目录目前是 EwokOS 移植的**拷贝脚手架**（内容与 `port_ewokos.c` 相同，Makefile 中对应行被注释），是留给桌面 SDL2 移植的占位。
+**HiDPI**: `eweb_port_sdl2_set_dpr(float)` makes `surface_new` allocate device pixels as `logical size × dpr`, and each draw/font callback scales up the logical coordinates — layout stays in CSS pixels while rasterization runs at native device resolution. The embedder must call it on the UI thread before `ewebview_create()` (sdlbrowser probes it from the `SDL_GetBasePath` side).
 
-## 10.7 新平台落地顺序
+**Link on demand**: both port objects compile into `libewebview.a` (`PORTING` decides which one to compile), but the linker pulls one in only if the embedder actually calls `eweb_port_ewokos()` / `eweb_port_sdl2()` — when an external platform links `libewebview.a` and provides its own port, it **introduces no** graph/font/SDL2/tinyhttpsc symbols at all (the Makefile header comment documents this design). Note that `eweb_port_sdl2()` is **not declared in `ewebview_port.h`** (the public header only declares `eweb_port_ewokos()`); an sdl2 embedder must declare it `extern` themselves.
 
-按依赖从底向上，每一步都有可验证的里程碑：
+## 10.7 New-Platform Landing Order
 
-1. **`eweb_port_init()` 清零**，填 `clock.tic_ms` —— 引擎节拍、定时器、看门狗预算全依赖它；
-2. **gfx 最小集**：`surface_new/free/dims/clear` + `fill_rect` + `blit` + `blit_fit_alpha`；
-3. **font 全集**（5 个 REQUIRED 成员）——到这一步，`ewebview_load("file:...")` 加载的纯文本页已能排版上屏；
-4. **`net.read_file`** → `file://` 本地页加载；
-5. **`net.request`/`free_response`**（记得关自动重定向）→ http(s) 页面与 CSS/图片下载；
-6. **`image.decode`** → `<img>` 与背景图；
-7. **按需补 OPTIONAL**：`surface_pixels`（Canvas ImageData 快路径）、`surface_set_clip`（圆角/clip）、`flatten_*`（曲线填充精度）、`text_size`、`sleep_ms`、`resolve_resource`、`sys.ptr_sane`；
-8. **`sys.log` 尽早接**——引擎的构建阶段耗时、字宽缓存命中率、任务队列活动全在日志里，是移植期调试的第一手数据。
+Bottom-up by dependency, each step with a verifiable milestone:
 
-每一步缺失时的降级行为都写在 `ewebview_port.h` 对应成员的注释里——HAL 的注释就是契约。
+1. **`eweb_port_init()` to zero**, fill `clock.tic_ms` — the engine beat, timers, and watchdog budget all depend on it;
+2. **the minimal gfx set**: `surface_new/free/dims/clear` + `fill_rect` + `blit` + `blit_fit_alpha`;
+3. **the full font set** (the 5 REQUIRED members) — at this point a plain-text page loaded via `ewebview_load("file:...")` can already be laid out on screen;
+4. **`net.read_file`** → `file://` local-page loading;
+5. **`net.request`/`free_response`** (remember to turn off auto-redirect) → http(s) pages and CSS/image downloads;
+6. **`image.decode`** → `<img>` and background images;
+7. **fill OPTIONAL as needed**: `surface_pixels` (Canvas ImageData fast path), `surface_set_clip` (rounded corners/clip), `flatten_*` (curve-fill precision), `text_size`, `sleep_ms`, `resolve_resource`, `sys.ptr_sane`;
+8. **wire `sys.log` early** — the engine's build-stage timings, char-width cache hit rate, and task-queue activity are all in the log, giving first-hand data for porting-phase debugging.
 
-## 10.8 宿主机预验证：litehtml/hosttest
+The degradation behavior when each step is missing is written in the corresponding member's comment in `ewebview_port.h` — the HAL's comments are the contract.
 
-移植出问题时要先分清"litehtml 集成问题"还是"平台问题"。`litehtml/hosttest/build.sh` 用宿主机编译器（macOS clang）把 litehtml + gumbo + 一个 stub 容器编成 `lhtest`，**不依赖任何移植层**——排版疑问先在宿主机上复现，再决定查哪一层。
+## 10.8 Host Pre-Validation: the sdl2 port + sdlbrowser
 
-## 10.9 移植检查清单
+When a port has problems, first distinguish a "litehtml integration problem" from a "platform problem". The default `PORTING=sdl2` host build (`make`, see Ch. 2) uses the native compiler to build the engine + `port_sdl2` + `bin/sdlbrowser` into a desktop executable — running real pages **without QEMU / target hardware**. Reproduce layout/script/networking questions first on the host sdlbrowser (it runs the same platform-agnostic core), then decide whether to investigate the porting layer or the core: if the host is fine but the target platform is not, the problem is almost always in one of the target port's tables.
 
-- [ ] `tic_ms` 单调、线程安全（双线程调用）
-- [ ] `surface_free` 容忍 NULL；`surface_dims` 可用于帧池校验
-- [ ] `blit_fit_alpha` 支持缩放 + alpha 混合
-- [ ] `char_width` 是 O(1) 级别（排版热路径）
-- [ ] `metrics` 回填四个行高度量
-- [ ] `net.request` **不自动跟随重定向**；响应内存活到 `free_response`
-- [ ] `image.decode` 不触碰引擎线程状态（跑在下载线程）
-- [ ] 句柄强转宏集中定义（参考移植的 `G/SG/FT/EF` 模式），不散落 cast
-- [ ] 全程在真机跑 `data/test/html/` 下的用例页（见第 11 章嵌入侧）
+> The old `litehtml/hosttest` diagnostic harness has been removed; its "host-side layout reproduction" duty is now carried by the sdl2 port + sdlbrowser, with more complete coverage (including JS/networking/Canvas, not just layout).
+
+## 10.9 Porting Checklist
+
+- [ ] `tic_ms` monotonic and thread-safe (called by both threads)
+- [ ] `surface_free` tolerates NULL; `surface_dims` usable for frame-pool validation
+- [ ] `blit_fit_alpha` supports scaling + alpha blending
+- [ ] `char_width` is O(1)-level (the layout hot path)
+- [ ] `metrics` back-fills the four line-height measures
+- [ ] `net.request` **does not auto-follow redirects**; the response lives until `free_response`
+- [ ] `image.decode` does not touch engine-thread state (runs on the download thread)
+- [ ] handle-cast macros defined centrally (the reference ports' `G/SG/FT/EF` pattern), no scattered casts
+- [ ] run test pages end-to-end on real hardware (or the host sdlbrowser): sdlbrowser ships a `res://html/` starter page; the EwokOS repo's `browser/data/test/html/` has fuller DOM/event/form/timer/canvas/storage cases (see Ch. 11 for the embedding side)

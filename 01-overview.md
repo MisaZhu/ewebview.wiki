@@ -1,126 +1,139 @@
-# 第 1 章 · 总体架构
+# Chapter 1 · Overall Architecture
 
-## 1.1 ewebview 是什么
+> Language: **English** | [中文](01-overview.zh)
 
-ewebview 是一个**自包含（self-contained）的嵌入式 Web 引擎**：给它一个 URL，它在后台线程里完成下载、解析、排版、脚本执行与光栅化，把结果以一块 ARGB8888 内存画布（`eweb_surface_t`）的形式交给嵌入者。嵌入者只需要把这块画布 blit 进自己的窗口。
+## 1.1 What ewebview Is
 
-它与 Chromium/WebKit 类引擎的根本区别在于**依赖方向**：
+ewebview is a **self-contained embedded web engine**: give it a URL and, on background threads, it downloads, parses, lays out, runs scripts, and rasterizes, handing the result to the embedder as an ARGB8888 in-memory canvas (`eweb_surface_t`). The embedder only needs to blit that canvas into their own window.
+
+Its fundamental difference from Chromium/WebKit-class engines lies in the **direction of dependency**:
 
 ```
-传统浏览器：引擎 -> 直接调用 OS 图形/网络/字体 API
-ewebview：  引擎 -> eweb_port_t 回调表 -> 由"移植层"决定调用什么
+Traditional browser: engine -> calls OS graphics/network/font APIs directly
+ewebview:            engine -> eweb_port_t callback tables -> the "porting layer" decides what to call
 ```
 
-核心代码（`ewebview/src/`）**不出现任何平台符号**——没有 `graph_t`、没有 socket、没有文件系统调用。它只认识：
+The core code (`ewebview/src/`) **contains no platform symbols** — no `graph_t`, no sockets, no filesystem calls. It only knows:
 
-- `eweb_surface_t*`：不透明画布句柄（EwokOS 上恰好是 `graph_t*`）；
-- `eweb_font_t*`：不透明字体句柄（EwokOS 上是 `font_t*`）；
-- `eweb_port_t` 里的六张函数表：gfx / font / image / net / clock / sys。
+- `eweb_surface_t*`: an opaque canvas handle (on EwokOS it happens to be `graph_t*`; on SDL2 it is a `sdl_surf_t*` wrapping an `SDL_Surface`);
+- `eweb_font_t*`: an opaque font handle (on EwokOS `font_t*`; on SDL2 a `sdl_font_t*` caching `TTF_Font*` by pixel size);
+- the six function tables in `eweb_port_t`: gfx / font / image / net / clock / sys.
 
-这一契约声明在 [`ewebview/porting/include/ewebview_port.h`](https://github.com/misazhu/ewebview/blob/main/ewebview/porting/include/ewebview_port.h)，公开 API 在 [`ewebview/include/ewebview.h`](https://github.com/misazhu/ewebview/blob/main/ewebview/include/ewebview.h)。
+This contract is declared in [`ewebview/porting/include/ewebview_port.h`](https://github.com/misazhu/ewebview/blob/main/ewebview/porting/include/ewebview_port.h); the public API is in [`ewebview/include/ewebview.h`](https://github.com/misazhu/ewebview/blob/main/ewebview/include/ewebview.h).
 
-## 1.2 设计目标
+## 1.2 Design Goals
 
-1. **可移植**：换平台 = 新写一份 port（填六张表），核心零改动。参考实现 `port_ewokos.c` 约 400 行。
-2. **可增量**：除 gfx/font/clock 外的每张表都是 OPTIONAL，留空则对应能力降级而不是崩溃——可以先点亮排版，再补网络，再补图片。
-3. **UI 永不阻塞**：下载、解析、排版、脚本都在引擎线程与下载线程上；UI 线程只投递命令、收事件、blit 帧。
-4. **零拷贝帧交付**：帧表面以所有权转移的方式跨线程移交，嵌入者甚至可以把表面强转回平台原生类型直接 blit（EwokOS 上就是这么做的）。
-5. **面向受限环境**：全部静态链接、无 C++ 异常/RTTI 依赖（litehtml 以 `-fno-rtti` 构建）、脚本运行带看门狗，恶意死循环无法锁死引擎。
+1. **Portable**: switching platforms = writing a new port (filling the six tables), with zero changes to the core. The repository provides two reference implementations: `port_ewokos.c` (~400 lines, the native EwokOS graphics stack) and `port_sdl2.c` (~1400 lines, desktop SDL2 / SDL2_ttf / SDL2_image / SDL2_gfx + libtinyhttpsc, with HiDPI).
+2. **Incremental**: every table except gfx/font/clock is OPTIONAL; leaving one empty degrades the corresponding capability rather than crashing — you can light up layout first, then add networking, then images.
+3. **The UI never blocks**: download, parse, layout, and scripts all run on the engine and download threads; the UI thread only posts commands, receives events, and blits frames.
+4. **Zero-copy frame delivery**: frame surfaces cross threads by ownership transfer; the embedder may even cast the surface back to the platform's native type and blit it directly (`graph_t*` on EwokOS, `SDL_Surface*` on SDL2).
+5. **Built for constrained environments**: everything statically linked, no C++ exception/RTTI dependency (litehtml builds with `-fno-rtti`), and script execution carries a watchdog so a malicious infinite loop cannot lock up the engine.
 
-## 1.3 分层结构
+## 1.3 Layered Structure
 
 ```
 ┌────────────────────────────────────────────────────────────┐
-│ 嵌入者（Embedder）：xBrowser / WidgetWebview / 你的应用       │  UI 线程
+│ Embedder: sdlbrowser / xBrowser / WidgetWebview             │  UI thread
 ├────────────────────────────────────────────────────────────┤
-│ 公开 C API：ewebview.h                                      │
+│ Public C API: ewebview.h                                    │
 │   create/load/stop/reload/set_viewport/post_event/scroll/   │
-│   tick/release_frame + eweb_listener_t 回调表               │
+│   tick/release_frame + eweb_listener_t callback table       │
 ├────────────────────────────────────────────────────────────┤
-│ 引擎核心（libewebview.a，平台无关 C++14）                     │  引擎线程
-│   ewebview.cc        引擎循环、build 状态机、帧池、下载调度    │  下载线程
-│   EWebContainer.cc   litehtml document_container 实现        │
-│   EWebJs.cc          mario VM 生命周期 + DOM/Event/Web 桥回调 │
-│   EWebCanvas(Glue)   <canvas> 离屏画布 + Canvas 桥胶水        │
-│   EWebCookies.cc     进程级 CookieJar                        │
+│ Engine core (libewebview.a, platform-agnostic C++14)         │  engine thread
+│   ewebview.cc        engine loop, build state machine,       │  download thread
+│                      frame pool, download scheduling         │
+│   EWebContainer.cc   litehtml document_container impl        │
+│   EWebJs.cc          mario VM lifecycle + DOM/Event/Web       │
+│                      bridge callbacks                         │
+│   EWebCanvas(Glue)   <canvas> offscreen surfaces + Canvas     │
+│                      bridge glue                             │
+│   EWebCookies.cc     process-level CookieJar                 │
 ├───────────────┬──────────────────────────┬─────────────────┤
-│ litehtml+gumbo│ mario VM + jsnative 桥    │ libwebp          │
-│ (liblitehtml.a│ (libmario.a)             │ (libwebp.a)      │
+│ litehtml+gumbo│ mario VM + jsnative       │ libwebp          │
+│ (liblitehtml.a│ bridges (libmario_jsn.a)  │ (libwebp.a)      │
 ├───────────────┴──────────────────────────┴─────────────────┤
-│ 移植层 HAL：eweb_port_t（gfx/font/image/net/clock/sys）       │  平台
-│   参考实现：port_ewokos.c = graph/font/tinyhttpsc/vfs/...    │
+│ Porting HAL: eweb_port_t (gfx/font/image/net/clock/sys)      │  platform
+│   Reference impls: port_sdl2.c   = SDL2/SDL2_ttf/SDL2_image/  │
+│                                    SDL2_gfx                  │
+│                    port_ewokos.c = graph/font/x/vfs          │
+│   Both share libtinyhttpsc (BearSSL HTTP/HTTPS) as the net    │
+│   table backend                                              │
 └────────────────────────────────────────────────────────────┘
 ```
 
-- **litehtml + gumbo**（vendored 于 `litehtml/`）：HTML 解析与 CSS 排版引擎。gumbo 是 HTML5 解析器（C），litehtml 在其上构建元素树并执行样式计算与布局（C++）。
-- **mario VM**（`mario_js/` 子模块）：字节码虚拟机 + JavaScript 前端，纯 C、无依赖，内存分配与输出都由宿主注入。
-- **jsnative**（`jsnative/natives/`）：四套浏览器桥——`js_dom`（Document/Element）、`js_event`（Event/EventTarget）、`js_web`（window/location/storage/XHR/fetch）、`js_canvas`（Canvas 2D），同样纯 C、平台无关。
-- **libwebp**：WebP 解码；其余图片格式（png/jpeg/gif/tga/svg）由移植层自行接入（EwokOS 走 graph_image/plutosvg）。
+- **litehtml + gumbo** (vendored in `litehtml/`): the HTML parsing and CSS layout engine. gumbo is the HTML5 parser (C); litehtml builds the element tree on top of it and performs style computation and layout (C++).
+- **mario VM** (the `mario_js/` submodule): a bytecode virtual machine + JavaScript frontend, pure C, no dependencies; memory allocation and output are injected by the host.
+- **jsnative** (`jsnative/natives/`): the four browser bridges — `js_dom` (Document/Element), `js_event` (Event/EventTarget), `js_web` (window/location/storage/XHR/fetch), `js_canvas` (Canvas 2D) — likewise pure C and platform-agnostic. Archived together with the VM as `libmario_jsn.a`.
+- **libtinyhttpsc** (`libtinyhttpsc/`): a standalone BearSSL HTTP/HTTPS client (pure C, no OS dependency); the `net.request` of both reference ports connects to it. Archived as `libtinyhttpsc.a`.
+- **libwebp**: WebP decoding; other image formats (png/jpeg/gif/tga/svg) are wired up by the porting layer itself (EwokOS goes through graph_image/plutosvg, SDL2 through SDL2_image).
 
-## 1.4 核心内部模块地图
+## 1.4 Core Internal Module Map
 
-引擎核心只有一个对外不透明类型 `ewebview_t`，其内部是 `eweb::EWebEngine`（见 `src/EWebInternal.h`）：
+The engine core exposes only one opaque external type `ewebview_t`, whose internals are `eweb::EWebEngine` (see `src/EWebInternal.h`):
 
-| 成员/模块 | 职责 |
+| Member/Module | Responsibility |
 | --- | --- |
-| `m_port` | 创建时按值拷贝的 `eweb_port_t`，一切平台调用的入口 |
-| `m_doc` / `m_container` | 当前**可见页**的 litehtml 文档与容器 |
-| `m_buildDoc` / `m_buildContainer` / `m_buildPhase` | **构建中**的新页与 build 状态机 |
-| `m_browser_context` / `m_buildContext` | 两份 litehtml context（样式表缓存），双缓冲交替使用 |
-| `m_cmdQueue` / `m_uiQueue` | UI→引擎命令队列、引擎→UI 事件队列 |
-| `m_taskQueue` / `m_resultQueue` | 子资源下载任务与结果队列（下载线程） |
-| `m_freeFrames` / `m_pendingFrame` | 视口帧池（双缓冲）与待认领帧 |
-| `m_jsVm` + JS 状态 | mario VM、脚本列表、运行预算、mutation 日志 |
-| `m_jsCanvases` | 每个 `<canvas>` 的离屏画布注册表 |
-| `EWebCookieJar`（进程单例） | HTTP 与 document.cookie 共享的 Cookie 仓库 |
+| `m_port` | The `eweb_port_t` copied by value at creation; the entry point for every platform call |
+| `m_doc` / `m_container` | The litehtml document and container of the currently **visible page** |
+| `m_buildDoc` / `m_buildContainer` / `m_buildPhase` | The new page **under construction** and the build state machine |
+| `m_browser_context` / `m_buildContext` | Two litehtml contexts (stylesheet caches), used alternately as a double buffer |
+| `m_cmdQueue` / `m_uiQueue` | UI→engine command queue, engine→UI event queue |
+| `m_taskQueue` / `m_resultQueue` | Subresource download task and result queues (download thread) |
+| `m_freeFrames` / `m_pendingFrame` | The viewport frame pool (double buffer) and the frame awaiting claim |
+| `m_jsVm` + JS state | mario VM, script lists (`m_jsScripts` / external `m_jsScriptSrcs`), run budget, mutation log |
+| `m_jsCanvases` | The offscreen-canvas registry for each `<canvas>` |
+| `EWebCookieJar` (process singleton) | The cookie store shared by HTTP and document.cookie |
 
-两个关键的内部接口把核心解耦：
+Two key internal interfaces decouple the core:
 
-- **`EWebContainerHost`**（`EWebContainer.h`）：容器在 litehtml 解析/排版期间需要引擎做的事——排队图片任务、加载 CSS、记录 media、排队导航、查询构建中止标志。容器因此不直接引用引擎类型。
-- **`js_*_callbacks_t`**（`jsnative/natives/*.h`）：四套 JS 桥对引擎的回调表，桥是纯 C，不认识 litehtml；`EWebJs.cc`/`EWebCanvasGlue.cc` 里的静态成员函数把这些回调落到 litehtml 文档与画布上。
+- **`EWebContainerHost`** (`EWebContainer.h`): the things the container needs the engine to do during litehtml parsing/layout — queue image tasks, load CSS, record media, queue navigation, query the build-abort flag. The container therefore does not directly reference engine types.
+- **`js_*_callbacks_t`** (`jsnative/natives/*.h`): the four JS bridges' callback tables into the engine. The bridges are pure C and know nothing of litehtml; static member functions in `EWebJs.cc`/`EWebCanvasGlue.cc` land these callbacks onto litehtml documents and canvases.
 
-## 1.5 一次页面加载的数据流
+## 1.5 Data Flow of One Page Load
 
 ```
-ewebview_load(url)                       [UI 线程]
-   │  投递 ECMD_NAVIGATE（立即返回）
+ewebview_load(url)                       [UI thread]
+   │  posts ECMD_NAVIGATE (returns immediately)
    ▼
-engineLoop() 取命令 → engineNavigate()   [引擎线程]
-   │  排队主文档任务 EWEB_TASK_HTML
+engineLoop() takes the command → engineNavigate()   [engine thread]
+   │  queues the main-document task EWEB_TASK_HTML
    ▼
-taskLoop() 取任务                        [下载线程]
-   │  net.request() 拉取字节，Cookie 逐跳处理，图片顺带解码
+taskLoop() takes the task                [download thread]
+   │  net.request() fetches bytes, cookies handled per hop, images decoded along the way
    ▼
-pushResult() → 引擎 processResults()
-   │  HTML 到手：extract_scripts() 剥离 <script>
+pushResult() → engine processResults()
+   │  HTML arrives: extract_scripts() strips inline script bodies;
+   │            external <script src> queued in document order as EWEB_TASK_SCRIPT downloads
    ▼
-build 状态机（第 4 章详述）：
-   PRELOAD_CSS → CREATE_DOC(gumbo+litehtml 解析) → RUN_JS(可选)
-   → RENDER_DOC(样式+布局) → SWAP_DOC(新页上屏) → 余下脚本渐进执行
+build state machine (detailed in Ch. 4):
+   PRELOAD_CSS → CREATE_DOC (gumbo+litehtml parse) → RUN_JS (optional)
+   → RENDER_DOC (style+layout) → SWAP_DOC (new page on screen) → remaining scripts run progressively
    │
    ▼
-engineRenderFrame()：gfx/font 回调光栅化视口 → EUET_FRAME
+engineRenderFrame(): gfx/font callbacks rasterize the viewport → EUET_FRAME
    │
    ▼
-ewebview_tick() → listener.on_frame(frame)   [UI 线程]
-   嵌入者 blit 上屏，旧帧 ewebview_release_frame() 归还帧池
+ewebview_tick() → listener.on_frame(frame)   [UI thread]
+   embedder blits to screen; the old frame returns to the pool via ewebview_release_frame()
 ```
 
-此后页面进入**存活期**：JS 定时器（`jsPollTimers`）、鼠标事件（`jsDispatchMouseEvent` → DOM 事件传播 → 可能改 DOM → 标脏 → 重排 → 重绘新帧）、滚动、`<canvas>` 动画，都由引擎循环持续驱动，UI 线程每拍调一次 `ewebview_tick()` 收事件即可。
+Thereafter the page enters its **live phase**: JS timers (`jsPollTimers`), mouse events (`jsDispatchMouseEvent` → DOM event propagation → possibly mutating the DOM → marking dirty → relayout → repaint a new frame), scrolling, and `<canvas>` animation are all continuously driven by the engine loop; the UI thread just calls `ewebview_tick()` once per tick to collect events.
 
-## 1.6 HTML、CSS、JS 三方协同（总览）
+## 1.6 HTML, CSS, JS Cooperation (Overview)
 
-三者的分工与交汇点（后续章节展开）：
+The division of labor and meeting points among the three (expanded in later chapters):
 
-- **HTML（gumbo/litehtml）** 产出元素树；`<script>` 在解析前被 `extract_scripts()` 剥出交给 JS，`<link>`/`<style>` 由容器转交 CSS 子系统。
-- **CSS（litehtml stylesheet + master.css）** 决定元素树如何排版与绘制；绘制本身不直接碰像素，而是回调容器的 `draw_text`/`draw_background`/`draw_borders`，再经 `eweb_port_t.gfx/font` 落盘到画布。
-- **JS（mario VM + 四套桥）** 通过 DOM 桥**读写同一棵 litehtml 元素树**（元素句柄就是 `litehtml::element*`），通过 Event 桥接收输入事件，通过 Web 桥读写 Cookie/存储/发起导航，通过 Canvas 桥向 `<canvas>` 位图画图。JS 的每次 DOM 变更都会标脏布局，由引擎在适当时机重排重绘——这就是"改了 DOM 屏幕就变"的完整链路。
+- **HTML (gumbo/litehtml)** produces the element tree; `<script>` is stripped out by `extract_scripts()` before parsing and handed to JS, while `<link>`/`<style>` are passed by the container to the CSS subsystem.
+- **CSS (litehtml stylesheet + master.css)** decides how the element tree is laid out and painted; painting itself does not touch pixels directly, but calls back the container's `draw_text`/`draw_background`/`draw_borders`, which then land on the canvas via `eweb_port_t.gfx/font`.
+- **JS (mario VM + four bridges)** reads and writes **the same litehtml element tree** through the DOM bridge (an element handle is a `litehtml::element*`), receives input events through the Event bridge, reads/writes cookies/storage and initiates navigation through the Web bridge, and draws into `<canvas>` bitmaps through the Canvas bridge. Every DOM change by JS marks the layout dirty, and the engine relayouts and repaints at the appropriate moment — this is the complete chain behind "change the DOM and the screen changes".
 
-细节：第 5 章（HTML/CSS）、第 6 章（JS 调度）、第 7 章（JS 桥）。
+Details: Ch. 5 (HTML/CSS), Ch. 6 (JS scheduling), Ch. 7 (JS bridges).
 
-## 1.7 与其他组件的关系
+## 1.7 Relationship to Other Components
 
-- **WidgetWebview**（`browser/libs/widget++/src/WidgetWebview/`）：把 ewebview 包成 widget++ 控件的参考嵌入者，约 500 行——证明核心之外不再需要任何 Web 逻辑。
-- **xBrowser**（`browser/apps/xBrowser/`）：完整浏览器应用 = WidgetWebview + 地址栏/状态栏/历史。
-- **Qt 侧**（`projects/qt/apps/qbrowser` 等）：同一份 SDK 头文件与库也可被 Qt 应用复用（litehtml 直接渲染到 `graph_t`）。
-- 测试页：`browser/data/test/html/*.html`（DOM、事件、表单、定时器、canvas、storage 等）。
+This repository is a **standalone** engine repo. Its artifacts (static libraries + public headers) are installed into an SDK directory (`build_$(ARCH)/$(HW)/`, or `system/build_$(ARCH)/$(HW)/` for EwokOS) and consumed by downstream applications:
+
+- **`bin/sdlbrowser`** (in this repo): an SDL2 desktop browser shell — the minimal complete embedder of the engine + `port_sdl2`, with address bar / status bar / history / scroll wheel / HiDPI. It is a living reference for porting and embedding (Ch. 11).
+- **WidgetWebview** (EwokOS repo `browser/libs/widget++/src/WidgetWebview/`): a reference embedder wrapping ewebview as a widget++ control, ~500 lines — proving that no web logic beyond the core is needed.
+- **xBrowser** (EwokOS repo `browser/apps/xBrowser/`): a full browser application = WidgetWebview + address bar/status bar/history, using `port_ewokos`.
+- Test pages: `bin/sdlbrowser/res/html/` ships a starter page and `master.css`; more complete DOM / event / form / timer / canvas / storage test-case pages live in the EwokOS repo's `browser/data/test/html/`.

@@ -1,144 +1,187 @@
-# 第 2 章 · 目录结构与构建系统
+# Chapter 2 · Directory Layout & Build System
 
-## 2.1 仓库布局
+> Language: **English** | [中文](02-build.zh)
 
-ewebview 位于 `browser/ewebview/`，是 `browser/` 仓库的一个子树。`browser/Makefile` 的构建顺序是 `DIRS = ewebview libs apps`：先构建本引擎，再构建 widget++ 等库，最后是 xBrowser 等应用。
+## 2.1 Repository Layout
+
+ewebview is now a **standalone repository** (no longer a subdirectory of some `browser/` tree). It carries two reference ports and a desktop demo shell, and builds both natively on the host (macOS/Linux) and cross-compiled into EwokOS.
 
 ```
-browser/ewebview/
-├── Makefile            # DIRS = libwebp litehtml jsnative ewebview
-├── libwebp/            # WebP 解码            -> libwebp.a
-├── litehtml/           # HTML 解析 + CSS 排版  -> liblitehtml.a
-│   ├── include/litehtml/   # litehtml 公开头
-│   ├── include/gumbo/      # gumbo 公开头（HTML5 解析器，纯 C）
-│   ├── include/master.css  # UA 默认样式表
-│   ├── src/                # litehtml 源（*.cpp）+ src/gumbo/（*.c）
-│   └── hosttest/           # 宿主机诊断 harness（不参与交叉编译）
-├── mario_js/           # mario 字节码 VM 子模块（内核 + JS 前端 + 内建类）
-├── jsnative/           # 浏览器桥 natives     -> 与 VM 合并为 libmario.a
+ewebview/
+├── Makefile            # DIRS = libtinyhttpsc libwebp jsnative litehtml ewebview
+│                       # (+ bin/sdlbrowser when PORTING=sdl2)
+├── make.inc            # shared build config: PORTING / OS_TYPE / ARCH / HW / SDK_DIR
+├── host.rule           # host (native gcc/g++, optional ccache) toolchain rules
+├── libtinyhttpsc/      # BearSSL HTTP/HTTPS client    -> libtinyhttpsc.a
+├── libwebp/            # WebP decoding                -> libwebp.a
+├── litehtml/           # HTML parsing + CSS layout     -> liblitehtml.a
+│   ├── include/litehtml/   # litehtml public headers
+│   ├── include/gumbo/      # gumbo public headers (HTML5 parser, pure C)
+│   └── src/                # litehtml sources (*.cpp) + src/gumbo/ (*.c)
+├── mario_js/           # mario bytecode VM submodule (kernel + JS frontend + builtin classes)
+├── jsnative/           # VM + browser bridges         -> libmario_jsn.a
 │   └── natives/            # js_dom.c js_event.c js_web.c js_canvas.c
-└── ewebview/           # 引擎核心             -> libewebview.a
-    ├── include/ewebview.h
-    ├── porting/            # HAL 契约 + EwokOS 参考实现
-    └── src/                # 平台无关核心
+├── ewebview/           # engine core + reference ports -> libewebview.a
+│   ├── include/ewebview.h
+│   ├── porting/include/ewebview_port.h   # HAL contract
+│   ├── porting/src/sdl2/port_sdl2.c      # desktop SDL2 reference port (default)
+│   ├── porting/src/ewokos/port_ewokos.c  # EwokOS reference port
+│   └── src/                              # platform-agnostic core
+├── bin/sdlbrowser/     # SDL2 desktop browser shell   -> sdlbrowser
+│   └── res/html/           # bundled default.html / default.css / master.css
+└── docs/wiki/          # this documentation
 ```
 
-## 2.2 构建顺序与依赖方向
+## 2.2 Build Order & Dependency Direction
 
-顶层 `Makefile` 按固定顺序递归构建：
+The top-level `Makefile` builds recursively in a fixed order:
 
 ```
-libwebp → litehtml → jsnative → ewebview
+libtinyhttpsc → libwebp → jsnative → litehtml → ewebview  (+ bin/sdlbrowser)
 ```
 
-顺序不是随意的：
+`bin/sdlbrowser` is appended to `DIRS` only when `PORTING=sdl2` (the default). The order is not arbitrary:
 
-1. **litehtml** 把 `include/` 整个拷进 SDK 的 `include/`（`<litehtml.h>`、`<litehtml/*.h>`、`<gumbo/*.h>`），ewebview 核心的 `EWebContainer.h` 直接 `#include <litehtml.h>`。
-2. **jsnative** 把 mario VM 与浏览器桥归档为 `libmario.a`，并把公开头装成 `<mario/*.h>`（`mario.h`、`js_dom.h`、`js_event.h`、`js_web.h`、`js_canvas.h`）；`EWebJs.cc` 依赖这些头。
-3. **ewebview** 最后构建，消费前两者的头文件。
+1. **libtinyhttpsc** and **libwebp** build first, installing their headers (`tinyhttpsc/*.h`, `webp.h`) into the SDK; both reference ports' `net.request` depends on tinyhttpsc and `image.decode` depends on webp.
+2. **jsnative** archives the mario VM and browser bridges into `libmario_jsn.a` and installs its public headers as `<mario/*.h>` (`mario.h`, `js_dom.h`, `js_event.h`, `js_web.h`, `js_canvas.h`); `EWebJs.cc` depends on these headers.
+3. **litehtml** copies its entire `include/` into the SDK's `include/` (`<litehtml.h>`, `<litehtml/*.h>`, `<gumbo/*.h>`); the ewebview core's `EWebContainer.h` directly `#include <litehtml.h>`.
+4. **ewebview** builds the core last, consuming all preceding headers and archiving the selected port alongside it.
+5. **bin/sdlbrowser** links all preceding artifacts + the SDL2 companion libraries into an executable demo.
 
-依赖严格单向：`ewebview 核心 → litehtml / mario 桥 → mario VM`，下层不知道上层存在。移植层（`porting/`）反向依赖 EwokOS 系统库，但被隔离在独立编译单元里（见 2.5）。
+Dependencies are strictly one-directional: `ewebview core → litehtml / mario bridges → mario VM`; lower layers do not know upper layers exist. The porting layer (`porting/`) depends in the reverse direction on platform system libraries (SDL2 or EwokOS graph/font/x), but is isolated in its own compilation unit (see 2.5).
 
-## 2.3 交叉编译配置链
+## 2.3 Two Build Modes & the Config Chain
 
-每个子库的 Makefile 头两行都是：
+The first two lines of every sub-library's Makefile are:
 
 ```make
-PROJS_ROOT_DIR=../..
-include $(PROJS_ROOT_DIR)/$(PORTING).inc
+PROJS_ROOT_DIR=..        # bin/sdlbrowser uses ../..
+include $(PROJS_ROOT_DIR)/make.inc
 ```
 
-`browser/$(PORTING).inc` 做的事：
+`make.inc` switches between two modes via `OS_TYPE`:
 
-- `ewokos`：EwokOS 源码树根目录，默认取本仓库根（`$(PORTING).inc` 自身位置推导），可用 `make ewokos=/path/to/ewokos` 覆盖；
-- `ARCH=aarch64`、`HW=virt` 默认值；
-- `SDK_DIR = $(ewokos)/system/build_$(ARCH)/$(HW)`——所有库的 `lib*.a` 与头文件都安装到这里；
-- `include $(EWOKOS_SYS_DIR)/platform/$(ARCH)/make.rule`——注入交叉工具链（`CROSS_COMPILE`）、`-ffreestanding` 等通用 flags；
-- **`-DLITEHTML_LIFETIME_DEBUG` 全局常开**：编译进 litehtml 的节点活性登记与权威活性门（`html_tag` lifetime registry）。关掉它时，被 mario VM 回收复用的内存块可能把"已释放元素"读成"存活"，样式遍历就会拿着悬垂指针崩溃。**任何构建都不要关它。**
+| Mode | Trigger | Toolchain rules | SDK_DIR (install target) |
+| --- | --- | --- | --- |
+| **Host native build** (default) | `OS_TYPE` unset | `host.rule` (native `gcc`/`g++`, transparently wrapped with `ccache` if installed) | `$(ewebview_root)/build_$(ARCH)/$(HW)`, default `build_aarch64/virt/` |
+| **EwokOS cross build** | `OS_TYPE=ewokos` | `$(ewokos)/system/platform/$(ARCH)/make.rule` (injects the cross toolchain, `-ffreestanding`, etc.) | `$(ewokos)/system/build_$(ARCH)/$(HW)` |
 
-各库 `BUILD_DIR = $(EWOKOS_SYS_DIR)/build_$(ARCH)/$(HW)`，产物一律 `ar crs` 成静态库放进 `$(SDK_DIR)/lib`——EwokOS 用户态只有静态链接。
+`make.inc` also does the following:
 
-## 2.4 四个子库的产物
+- `ewokos`: the EwokOS source-tree root, defaulting to **the parent directory of this repository**, derived from `make.inc`'s own location (`:=` expands immediately to an absolute path so `~` is never handed literally to gcc); overridable with `make ewokos=/path/to/ewokos`;
+- `ARCH=aarch64`, `HW=virt` defaults; `ALL_ARCH_DIRS` lists all architecture output directories so `clean` cleans them thoroughly;
+- **`-DLITEHTML_LIFETIME_DEBUG` is globally always-on**: it compiles in litehtml's node-liveness registration and the authoritative liveness gate (the `html_tag` lifetime registry). When turned off, memory blocks recycled by the mario VM may read a "freed element" as "alive", and style traversal will crash on a dangling pointer (w3.org freezes the entire window). **Never turn it off in any build.**
 
-### libwebp（`libwebp/Makefile`）
+Each library's artifacts are always `ar crs`-archived into a static library placed in `$(SDK_DIR)/lib`, with public headers copied into `$(SDK_DIR)/include` — EwokOS userland only has static linking, and the host demo uses the same static artifacts.
 
-裁剪版 WebP 解码，归档 `libwebp.a`，头文件 `webp.h` 拷入 SDK。暴露 `webp_is_webp()` / `webp_decode()` / `webp_image_free()`，像素格式 ARGB8888。EwokOS 移植层的 `image.decode` 用它补 graph_image 没有的 WebP。
+## 2.4 Artifacts of the Five Sub-Libraries
 
-### litehtml（`litehtml/Makefile`）
+### libtinyhttpsc (`libtinyhttpsc/Makefile`)
 
-- `LITEHTML_OBJS`：litehtml 排版引擎全部 `.cpp`（元素类 `el_*.o`、`document.o`、`stylesheet.o`、`css_selector.o`、`media_query.o`、`flex_layout.o` 等）；
-- `GUMBO_OBJS`：gumbo 解析器全部 `.c`（tokenizer、parser、utf8、char_ref……）；
-- 两者合入同一个 `liblitehtml.a`；
-- flags：`-fno-rtti -nostdinc++`（freestanding 兼容）、`-MMD -MP`（**头文件依赖追踪必须保留**——`element.h`/`html_tag.h` 这类公共头改动时，没有 `.d` 会让旧对象混进新归档，vtable 错位导致难查的运行时崩溃）。
+A self-contained BearSSL HTTP/HTTPS client amalgamation, archived as `libtinyhttpsc.a`, with headers `tinyhttpsc/*.h` copied into the SDK. It needs only the libc/socket headers installed by the SDK (`sys/socket.h`, etc.); the BearSSL engine is embedded in `src/BearHttpsClientOne.c`, with **no external TLS dependency**. Both reference ports' `net.request` are built on it.
 
-### jsnative（`jsnative/Makefile`）
+### libwebp (`libwebp/Makefile`)
 
-目录里没有 VM 本体——`MARIO_VM = ../mario_js`，它把子模块里的 VM 源与本地桥一起归档：
+A trimmed WebP decoder, archived as `libwebp.a`, with the header `webp.h` copied into the SDK. It exposes `webp_is_webp()` / `webp_decode()` / `webp_image_free()`, pixel format ARGB8888. The porting layer's `image.decode` uses it to supply the WebP support the platform image library lacks.
+
+### litehtml (`litehtml/Makefile`)
+
+- `LITEHTML_OBJS`: all `.cpp` of the litehtml layout engine (element classes `el_*.o`, `document.o`, `stylesheet.o`, `css_selector.o`, `media_query.o`, `flex_layout.o`, etc.);
+- `GUMBO_OBJS`: all `.c` of the gumbo parser (tokenizer, parser, utf8, char_ref…);
+- both merged into the same `liblitehtml.a`;
+- flags: `-fno-rtti`, `-MMD -MP` (**header dependency tracking must be kept** — when a public header like `element.h`/`html_tag.h` changes, missing `.d` files let stale objects mix into the new archive, causing vtable misalignment and hard-to-diagnose runtime crashes);
+- **`-nostdinc++` is applied only for `PORTING=ewokos`**: EwokOS uses the SDK's EWOK_STL as its sole C++ standard library and needs the toolchain's own C++ headers hidden; whereas the native sdl2 build compiles against the host libc++/libstdc++, whose SDK include directory carries no STL, so adding `-nostdinc++` would make `<string>`/`<vector>` unfindable.
+
+### jsnative (`jsnative/Makefile`)
+
+The directory contains no VM body itself — `MARIO_VM = ../mario_js`; it archives the submodule's VM sources together with the local bridges:
 
 ```
-libmario.a =
-  VM 内核      mario/mario.c mario/lex/mario_lex.c mario/bcdump/bcdump.c
-  JS 编译器    lang/js/compiler.c
-  内建类       native/builtin/{Object,Array,String,Console,Promise,Map,Set,...}
+libmario_jsn.a =
+  VM kernel      mario/mario.c mario/lex/mario_lex.c mario/bcdump/bcdump.c
+  JS compiler    lang/js/compiler.c
+  builtin classes native/builtin/{Object,Array,String,Console,Promise,Map,Set,
+               Symbol,Proxy,Reflect,WeakRef,FinalizationRegistry,
+               SharedArrayBuffer,Atomics,RegExp,BigInt,ArrayBuffer,DataView,
+               TypedArray,Number,Error}
                native/natives/{JSON,Date,Math}
-  浏览器桥     jsnative/natives/{js_dom,js_event,js_web,js_canvas}.c
+  browser bridges jsnative/natives/{js_dom,js_event,js_web,js_canvas}.c
 ```
 
-头文件以 `<mario/*.h>` 命名空间安装。**目录名 `jsnative` 只是源码组织**（早前叫 `mario/`），库名与头文件命名空间保持 `mario` 不变以兼容存量代码。
+Headers install under the `<mario/*.h>` namespace (`js_natives_priv.h` stays private). **The library name is `libmario_jsn.a` (jsn = JS natives)**; the directory name `jsnative` is only source organization (it was earlier called `mario/`), and the header namespace stays `mario` for compatibility with existing code.
 
-### ewebview（`ewebview/Makefile`）
+### ewebview (`ewebview/Makefile`)
 
 ```make
 EWEBVIEW_OBJS = ewebview.o EWebContainer.o EWebCanvas.o EWebCanvasGlue.o \
-                EWebJs.o EWebCookies.o eweb_el_input.o     # C++14，平台无关
-PORT_OBJS     = port_ewokos.o                              # C99，EwokOS 参考移植
+                EWebJs.o EWebCookies.o eweb_el_input.o     # C++14, platform-agnostic
+PORT_OBJS     = $(ARCH)/porting/$(PORTING)/port_$(PORTING).o   # C99, the selected reference port
 TASK = $(TARGET_DIR)/lib/libewebview.a
 ```
 
-关键设计：**核心与参考移植打进同一个归档，但移植层是按需链接的**。`port_ewokos.o` 只在嵌入者引用 `eweb_port_ewokos()` 时才被 `ld` 从归档里拉出来——所以一个外来平台可以链接 `libewebview.a` 并自带 port，而不会把 graph/font/tinyhttpsc 的符号依赖拖进来。这是"核心可移植"在构建系统层面的落地。
+Key design:
 
-安装的头文件只有两个：`ewebview.h`（公开 API）与 `ewebview_port.h`（HAL 契约）。
+- **`PORTING` decides which port goes into the archive**: `PORTING=sdl2` (default) compiles `port_sdl2.o`; `PORTING=ewokos` compiles `port_ewokos.o`. When `PORTING=sdl2`, the Makefile also uses `sdl2-config --cflags` to add the header paths of SDL2 and its companion libraries (SDL2_image/_ttf/_gfx) plus `-D_THREAD_SAFE`, portable across Apple Silicon `/opt/homebrew`, Intel `/usr/local`, and Linux distributions; this block takes effect only when `PORTING=sdl2` and `sdl2-config` exists.
+- **The core and reference port are packed into the same archive, but the porting layer is linked on demand**: a port object is pulled out of the archive by `ld` only when the embedder references `eweb_port_sdl2()` / `eweb_port_ewokos()` — so a foreign platform can link `libewebview.a` and bring its own port without dragging in SDL2 or graph/font/tinyhttpsc symbol dependencies. This is how "portable core" lands at the build-system level.
 
-## 2.5 应用侧链接
+Only two headers are installed: `ewebview.h` (public API) and `ewebview_port.h` (HAL contract). Note that `eweb_port_sdl2()` is **not declared in a public header** (`ewebview_port.h` only declares `eweb_port_ewokos()`); an sdl2 embedder must declare it `extern` themselves (see `bin/sdlbrowser/main.c`).
 
-以 xBrowser（`browser/apps/xBrowser/Makefile`）为例：
+## 2.5 Application-Side Linking
+
+Take the host demo `bin/sdlbrowser/Makefile` as an example:
+
+```make
+LIBS = -lewebview -llitehtml -lmario_jsn -lwebp -ltinyhttpsc \
+       $(SDL2_LIBS) -lm -lpthread
+# macOS appearance detection (AppleInterfaceStyle) uses CoreFoundation
+ifeq ($(shell uname -s),Darwin)
+LIBS += -framework CoreFoundation
+endif
+```
+
+Key points:
+
+- Static archives are ordered by **dependency order**: caller first, callee after (`-lewebview` before `-llitehtml`/`-lmario_jsn`, `-ltinyhttpsc` backstopping network symbols);
+- `libewebview.a` is C++14 internally, linked with `$(CXX)` to bring in libstdc++;
+- SDL2 and companion-library include/link flags are resolved by `pkg-config` (`sdl2 SDL2_ttf SDL2_gfx`, falling back to `-lSDL2_image` when `SDL2_image` has no `.pc`) or by `sdl2-config`;
+- `PROJ_LIBS` lists the five `.a` files as link prerequisites, so even when "only the engine changed and `main.o` is unchanged" `sdlbrowser` is re-linked, leaving no stale binary.
+
+On the EwokOS side, xBrowser links like this:
 
 ```
 $(LD) -Ttext=100 main.o -o xBrowser \
-    $(EWOK_LIB_X) -lWidgetWebview -lewebview -lmario -lwebp -llitehtml \
+    $(EWOK_LIB_X) -lWidgetWebview -lewebview -lmario_jsn -lwebp -llitehtml \
     -ltinyhttpsc -lsocket $(EWOK_LIB_GRAPH) $(EWOK_LIBC) -lcxx
 ```
 
-要点：
+`-Ttext=100` is the uniform static non-PIE layout for EwokOS user binaries; `port_ewokos.o` pulls in `graph/font/tinyhttpsc/socket/vfs/x` symbols, so the system libraries `$(EWOK_LIB_GRAPH)`, `-ltinyhttpsc -lsocket`, etc. must follow — this is exactly the "pull in on demand" described in 2.4.
 
-- 静态归档按**依赖序**排列：调用者在前，被调者在后（`-lewebview` 先于 `-llitehtml`，`-lmario` 在 `-lewebview` 之后等）；
-- `-Ttext=100`：EwokOS 用户二进制统一静态非 PIE 布局；
-- `libewebview.a` 里的 `port_ewokos.o` 把 `graph/font/tinyhttpsc/socket/vfs/x` 等符号引入，因此后面必须跟 `$(EWOK_LIB_GRAPH)`、`-ltinyhttpsc -lsocket` 等系统库——这正是 2.4 说的"按需拉入"。
+## 2.6 Running sdlbrowser
 
-## 2.6 宿主机诊断 harness（hosttest）
-
-`litehtml/hosttest/` 不参与交叉编译，是一个**在 macOS 上用 clang 直接构建 litehtml + gumbo** 的诊断程序：
+The host build produces `build_aarch64/virt/bin/sdlbrowser` and copies `bin/sdlbrowser/res/` into a sibling `res/` (the `res://` protocol root, see Ch. 9/10):
 
 ```sh
-cd litehtml/hosttest && ./build.sh   # 产出 build/lhtest
+make                                        # default PORTING=sdl2, host native build
+./build_aarch64/virt/bin/sdlbrowser          # loads res://html/default.html
+./build_aarch64/virt/bin/sdlbrowser https://www.w3.org
 ```
 
-- `main.cpp`：一个极简 `document_container`（假字体度量、记录 draw 调用），加载真实 HTML+CSS 后 dump 计算样式与几何；
-- `stub/ewoksys/*.h`、`stubs.c`：把 litehtml 里引用的少量 EwokOS 符号（`kernel_tic_ms`、`klog`）打桩；
-- 用途：**不起 QEMU 就能复现排版问题**（样式缺失、宽高异常、选择器匹配）。移植或修 litehtml bug 时先在这里验证，比全链路 QEMU 快几个数量级。
+At runtime it needs SDL2 / SDL2_ttf / SDL2_image / SDL2_gfx (macOS: `brew install sdl2 sdl2_ttf sdl2_image sdl2_gfx`; Linux: the corresponding distro packages). `sdlbrowser` comes with an address bar, status bar, forward/back/stop/reload, scroll-wheel scrolling, and HiDPI scaling — the minimal complete embedder of engine + `port_sdl2` (Ch. 11 walks through it point by point).
 
-## 2.7 调试开关
+## 2.7 Debug Switches
 
-| 开关 | 位置 | 作用 |
+| Switch | Location | Effect |
 | --- | --- | --- |
-| `-DLITEHTML_LIFETIME_DEBUG` | `browser/make.inc`（常开） | litehtml 节点活性登记，防悬垂指针（见 2.3） |
-| `-DEWEBVIEW_DEBUG` | 编译 ewebview 时加 | 打开核心 `EWEB_LOG`（默认编译为空操作，输出走 stderr） |
-| `XBROWSER_HEAPSTAT=1` | 运行时环境变量 | WidgetWebview 定时打印堆统计 |
-| `sys.log` 钩子 | 移植表 | JS `console.*` 与 `[ewebview]` 引擎日志的出口（EwokOS 上是 `klog`） |
+| `-DLITEHTML_LIFETIME_DEBUG` | `make.inc` / `host.rule` (always on) | litehtml node-liveness registration, preventing dangling pointers (see 2.3) |
+| `-DEWEBVIEW_DEBUG` | add when compiling ewebview | enables the core `EWEB_LOG` (`EWebLog.h`, compiled to a no-op by default; output goes through `sys.log`/stderr) |
+| `DEBUG=yes` | `host.rule` | host build carries `-g` instead of `-O2` |
+| `sys.log` hook | porting table | the outlet for JS `console.*` and `[ewebview]` engine logs (`klog` on EwokOS, `SDL_Log` on SDL2) |
 
-## 2.8 常见构建陷阱
+## 2.8 Common Build Pitfalls
 
-1. **改了公共头但对象没重编** → 确认 `-MMD -MP` 与 `-include $(OBJS:.o=.d)` 存在（litehtml/ewebview 的 Makefile 都有）。
-2. **新增子目录忘记登记** → 顶层 `Makefile` 的 `DIRS` 是显式列表，不是通配。
-3. **链接报缺 graph/font 符号** → 检查是否引用了 `eweb_port_ewokos()` 但漏了 `$(EWOK_LIB_GRAPH)`；反之纯外来 port 不应出现这些符号。
-4. **`mario_js` 子模块未初始化** → `git submodule update --init`（jsnative 编译 `../mario_js/...` 的源，为空目录时报找不到文件）。
+1. **Changed a public header but objects didn't recompile** → confirm `-MMD -MP` and `-include $(OBJS:.o=.d)` exist (the litehtml/ewebview/jsnative Makefiles all have them).
+2. **Forgot to register a new subdirectory** → the top-level `Makefile`'s `DIRS` is an explicit list, not a wildcard.
+3. **Host build reports `<string>`/`<vector>` not found** → check whether `-nostdinc++` was mistakenly applied to a non-ewokos build (that flag should only appear when `PORTING=ewokos`, see 2.4).
+4. **Link reports missing graph/font symbols** → check whether `eweb_port_ewokos()` was referenced but `$(EWOK_LIB_GRAPH)` omitted; conversely a purely foreign port or the sdl2 port should not surface these symbols.
+5. **sdl2 build reports missing SDL headers/libraries** → confirm `sdl2-config` is installed or `pkg-config` can resolve `sdl2 SDL2_ttf SDL2_gfx` (`SDL2_image` falls back to `-lSDL2_image` when it has no `.pc`).
+6. **`mario_js` submodule not initialized** → `git submodule update --init` (jsnative compiles sources from `../mario_js/...`; an empty directory reports files not found).

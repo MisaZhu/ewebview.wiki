@@ -1,154 +1,188 @@
-# 第 11 章 · 嵌入指南
+# Chapter 11 · Embedding Guide
 
-本章面向把 ewebview 装进自己应用的读者：C API 的调用次序、帧与滚动的所有权契约、每个监听器钩子的语义，最后解剖参考实例 `WidgetWebview` + `xBrowser`。全部 API 在 `ewebview/include/ewebview.h`。
+> Language: **English** | [中文](11-embedding.zh)
 
-## 11.1 最小嵌入序列
+This chapter is for readers embedding ewebview into their own application: the calling order of the C API, the ownership contracts of frames and scrolling, the semantics of every listener hook, and finally an anatomy of the reference examples `WidgetWebview` + `xBrowser`. All APIs are in `ewebview/include/ewebview.h`.
+
+## 11.1 Minimal Embedding Sequence
 
 ```c
 #include <ewebview.h>
 #include <ewebview_port.h>
 
-/* 1. 移植表：用参考移植，或按第 10 章自填 */
+/* 1. Porting table: use a reference port, or fill your own per Ch. 10 */
 eweb_port_t port;
 eweb_port_init(&port);
-eweb_port_ewokos(&port, NULL);          /* EwokOS 参考移植 */
+eweb_port_ewokos(&port, NULL);          /* the EwokOS reference port */
+/* or desktop (the default build's port; declare it extern yourself):
+   extern void eweb_port_sdl2(eweb_port_t*, void*);
+   eweb_port_sdl2(&port, NULL);          // SDL_Init(VIDEO) first, optionally _set_dpr() */
 
-/* 2. 建引擎（引擎线程立即启动并驻车）；gfx/font/clock 缺失会返回 NULL */
+/* 2. Create the engine (the engine thread starts and parks immediately); returns NULL if gfx/font/clock are missing */
 ewebview_t* v = ewebview_create(&port);
 
-/* 3. 装监听器（只填关心的钩子，其余留 NULL） */
+/* 3. Install listeners (fill only the hooks you care about, leave the rest NULL) */
 eweb_listener_t lis;
 eweb_listener_init(&lis);
 lis.ud       = my_ctx;
-lis.on_frame = my_on_frame;             /* 帧交付，唯一真正必须的钩子 */
+lis.on_frame = my_on_frame;             /* frame delivery, the only truly mandatory hook */
 ewebview_set_listener(v, &lis);
 
-/* 4. 视口 + 导航 */
+/* 4. Viewport + navigation */
 ewebview_set_viewport(v, win_w, win_h);
 ewebview_load(v, "https://example.com/");
 
-/* 5. UI 主循环：每个 tick（如 30Hz 定时器）泵一次 */
-ewebview_tick(v);                       /* 所有 listener 回调在这里触发 */
+/* 5. UI main loop: pump once per tick (e.g. a 30Hz timer) */
+ewebview_tick(v);                       /* all listener callbacks fire here */
 
-/* 6. 输入与滚动（都是排队即返回） */
+/* 6. Input and scrolling (both queue-and-return) */
 ewebview_post_event(v, &ev);
 ewebview_scroll(v, x, y);
 
-/* 7. 析构：先归还所有收养的帧，再销毁 */
+/* 7. Destruction: return all adopted frames first, then destroy */
 ewebview_release_frame(v, held_frame);
 ewebview_destroy(v);
 ```
 
-## 11.2 线程契约（再强调）
+## 11.2 Threading Contract (Emphasized Again)
 
-- **UI → 引擎**的每个 API（`load/stop/reload/set_viewport/scroll/post_event/set_js_enabled`）都只是**往命令队列塞一条命令并立即返回**——窗口永远不会被一次 fetch/parse 卡住；
-- **引擎 → UI**的所有回调都在 **UI 线程上、`ewebview_tick()` 内部**触发。因此回调里**绝不能阻塞**（阻塞 tick 就是阻塞整个浏览器 UI），也不要在回调里重入引擎 API 以外的引擎状态；
-- 引擎线程与下载线程是引擎私有的（第 3 章），嵌入者永远不需要碰它们。
+- Every **UI → engine** API (`load/stop/reload/set_viewport/scroll/post_event/set_js_enabled`) merely **pushes a command into the command queue and returns immediately** — the window is never stuck by a fetch/parse;
+- All **engine → UI** callbacks fire **on the UI thread, inside `ewebview_tick()`**. So a callback must **never block** (blocking tick means blocking the whole browser UI), and must not re-enter engine state other than the engine APIs from within a callback;
+- The engine and download threads are private to the engine (Ch. 3); the embedder never needs to touch them.
 
-## 11.3 帧交付与所有权
+## 11.3 Frame Delivery & Ownership
 
 ```c
 void my_on_frame(void* ud, eweb_surface_t* frame,
                  int frame_scroll_x, int frame_scroll_y, int doc_w, int doc_h);
 ```
 
-- **所有权随回调转移**：嵌入者收养这帧（通常当作显示缓存，在自己的 repaint 里 blit 它），用完后经 `ewebview_release_frame()` 归还——一般在收养下一帧之前还上一帧；
-- **背压**：帧未归还期间引擎不会再往这块表面画——天然限制在帧数，无跨线程像素拷贝、无每帧分配；
-- **零拷贝**：嵌入者与移植同平台时，帧句柄就是平台原生表面。EwokOS 上 `frameGraph()` 直接把 `eweb_surface_t*` 强转回 `graph_t*` blit 进窗口（等价于 `surface_native()` 的快捷方式）；
-- `doc_w/doc_h` 是文档完整尺寸，用来给滚动条定比例。
+- **Ownership transfers with the callback**: the embedder adopts the frame (usually as a display cache, blitting it in its own repaint) and returns it via `ewebview_release_frame()` after use — generally returning the previous frame before adopting the next one;
+- **Ensure you no longer read its pixels before returning it**: once `ewebview_release_frame()` is called, the surface returns to the engine frame pool immediately and the next render may overwrite it right away. If you still need to copy its pixels (e.g. sdlbrowser uploading the `SDL_Surface` into a streaming `SDL_Texture`), you must **finish copying before returning it**: sdlbrowser parks the old frame in `frame_prev` and releases it in `upload_frame()` only after the new frame has been uploaded into the texture (otherwise you get tearing rows / ghost text / half-drawn images);
+- **Backpressure**: while a frame is unreturned the engine does not paint onto that surface again — naturally limited to a frame count, with no cross-thread pixel copy and no per-frame allocation;
+- **Zero copy**: when the embedder and the port are on the same platform, the frame handle is the platform's native surface. On EwokOS `frameGraph()` casts the `eweb_surface_t*` straight back to `graph_t*` and blits it into the window (equivalent to a shortcut for `surface_native()`); on SDL2 the `eweb_surface_t*` wraps an `SDL_Surface*`, and sdlbrowser uploads it into a streaming `SDL_Texture` then `SDL_RenderCopy`s it into the content area;
+- `doc_w/doc_h` are the full document size, used to scale the scrollbar.
 
-## 11.4 滚动模型：位移 blit + 权威回执
+## 11.4 The Scrolling Model: Displacement blit + Authoritative Receipt
 
-滚动是嵌入者与引擎的**双人舞**，目的是让拖滚/滚轮零延迟：
+Scrolling is a **duet** between the embedder and the engine, aimed at zero-latency drag/wheel scrolling:
 
 ```
-用户滚动手势
-  │  1. 嵌入者按最后已知文档几何 clamp 目标偏移
-  │  2. 立即移动自己的 live offset → onRepaint 把缓存帧
-  │     按 (frameScroll - liveScroll) 位移 blit（页面即时跟手）
-  │  3. ewebview_scroll(x, y) 通知引擎
+User scroll gesture
+  │  1. The embedder clamps the target offset by the last-known document geometry
+  │  2. Immediately moves its own live offset → onRepaint blits the cached frame
+  │     displaced by (frameScroll - liveScroll) (the page follows the finger instantly)
+  │  3. ewebview_scroll(x, y) notifies the engine
   ▼
-引擎线程：更新滚动偏移 → 重绘暴露出的条带 → 触发页面 scroll 处理器
-  │  4. on_frame 带来按新偏移渲染的完整帧
-  │  5. 权威事件 on_scroll(x, y, doc_w, doc_h)：换页归零、
-  │     window.scrollTo、脚本运行结束都会发 → 嵌入者把
-  │     live offset 与滚动条 snap 到它
+Engine thread: update the scroll offset → repaint the exposed strip → trigger the page's scroll handler
+  │  4. on_frame brings a full frame rendered at the new offset
+  │  5. The authoritative event on_scroll(x, y, doc_w, doc_h): fired on page-change zeroing,
+  │     window.scrollTo, and end of a script run → the embedder snaps
+  │     its live offset and scrollbar to it
 ```
 
-`WidgetWebview::onRepaint` 里的位移公式（`WidgetWebview.cc`）：
+The displacement formula in `WidgetWebview::onRepaint` (`WidgetWebview.cc`):
 
 ```cpp
 int dx = r.x + (m_frameScrollX - m_scrollX);
 int dy = r.y + (m_frameScrollY - m_scrollY);
 ```
 
-注意 **`EWEB_MOUSE_WHEEL` 引擎直接忽略**——滚轮手势由嵌入者自己换算成 `ewebview_scroll()`（文档坐标由引擎换算，见 7.3 的命中测试）。
+sdlbrowser's version of the same formula adds HiDPI scaling (scroll offsets are logical CSS px, the blit runs in device px, `bin/sdlbrowser/main.c`):
 
-## 11.5 监听器钩子逐个看
+```c
+int dx = cr.x + lroundf((b->frame_sx - b->scroll_x) * b->ui_scale);
+int dy = cr.y + lroundf((b->frame_sy - b->scroll_y) * b->ui_scale);
+```
 
-| 钩子 | 语义与典型用法 |
+Note that the **engine ignores `EWEB_MOUSE_WHEEL` directly** — the wheel gesture is converted by the embedder itself into `ewebview_scroll()` (document coordinates are converted by the engine; see the hit test in 7.3).
+
+## 11.5 The Listener Hooks One by One
+
+| Hook | Semantics & typical use |
 | --- | --- |
-| `on_frame` | 见 11.3。唯一不可省略的钩子 |
-| `on_scroll` | 引擎权威滚动偏移（换页归零 / `window.scrollTo` / 脚本运行结束）。snap live offset 与滚动条 |
-| `on_url` | 可见页 URL 变了（地址栏加载或页内导航）。**嵌入者拥有会话历史**——在这里记录 |
-| `on_title` | `<title>` 或 `document.title`，刷窗口标题 |
-| `on_status` | 状态栏文本 + 进度（链接目标、加载消息、`alert()` 文本） |
-| `on_build_status` | 构建遮罩：`overlay=true` 仅在**真实构建**进行中（post-swap 脚本运行不算）——可以罩住页面显示 `text` + 0..100 进度条 |
-| `on_cursor` | 悬停链接时请求光标形状（如 `"pointer"`）；可能为 NULL/`"default"` |
-| `on_dialog` | `alert/confirm/prompt` 文本，**非阻塞**呈现（引擎永不等待模态；confirm 按 cancel、prompt 按 null 应答） |
-| `on_task_start/end/failed` | 子资源任务生命周期（类型为 `EWEB_TASK_HTML/CSS/IMAGE`），驱动进度指示 |
-| `on_tasks_end` | 任务队列排空——熄灭加载指示的时机 |
+| `on_frame` | see 11.3. The only non-omittable hook |
+| `on_scroll` | the engine's authoritative scroll offset (page-change zeroing / `window.scrollTo` / end of a script run). Snap the live offset and scrollbar |
+| `on_url` | the visible page URL changed (an address-bar load or in-page navigation). **The embedder owns the session history** — record it here |
+| `on_title` | `<title>` or `document.title`, refresh the window title |
+| `on_status` | status-bar text + progress (link target, load message, `alert()` text) |
+| `on_build_status` | the build overlay: `overlay=true` only during a **real build** (a post-swap script run does not count) — you may mask the page and show `text` + a 0..100 progress bar |
+| `on_cursor` | requests a cursor shape when hovering a link (e.g. `"pointer"`); may be NULL/`"default"` |
+| `on_dialog` | `alert/confirm/prompt` text, presented **non-blocking** (the engine never waits for a modal; confirm answers cancel, prompt answers null) |
+| `on_task_start/end/failed` | subresource task lifecycle (type is `EWEB_TASK_HTML/CSS/IMAGE/SCRIPT`), drives the progress indicator |
+| `on_tasks_end` | the task queue drained — the moment to turn off the loading indicator |
 
-## 11.6 输入映射
+## 11.6 Input Mapping
 
 ```c
 typedef struct eweb_event {
     int mouse_state;  /* EWEB_MOUSE_MOVE/DOWN/UP/CLICK/DOUBLE_CLICK/WHEEL */
     int button;       /* EWEB_BUTTON_NONE/LEFT/MIDDLE/RIGHT */
-    int cx, cy;       /* 视口左上原点 client 坐标 */
-    int wheel;        /* 仅 WHEEL：-1 上 / +1 下（行） */
+    int cx, cy;       /* client coordinates with the viewport top-left as origin */
+    int wheel;        /* WHEEL only: -1 up / +1 down (lines) */
 } eweb_event_t;
 ```
 
-`cx/cy` 必须由嵌入者算好（引擎不知道嵌入者的窗口几何）。引擎侧负责：DOM 鼠标事件派发（捕获→目标→冒泡，见 7.3）、hover 跟踪、`<a href>` 点击跟随（8px 抖动门限）。
+`cx/cy` must be computed by the embedder (the engine does not know the embedder's window geometry). The engine side handles: DOM mouse-event dispatch (capture→target→bubble, see 7.3), hover tracking, and `<a href>` click following (the 8px jitter threshold).
 
-## 11.7 配置面
+## 11.7 The Configuration Surface
 
-- `ewebview_set_viewport(w, h)`：重排 + 重绘 + 派发 `window.onresize`；
-- `ewebview_set_default_css(url)`：换 UA 默认样式表（首个页面加载前调，见 5.4）；
-- `ewebview_set_js_enabled(bool)`：默认开。关闭会释放 VM，下一次加载剥掉 `<script>`；
-- `ewebview_stop()`：中止在途加载，保留屏幕上已有内容；`ewebview_reload()`：重载当前页；`ewebview_get_url()`：当前可见页 URL（引擎持有，下次导航前有效）。
+- `ewebview_set_viewport(w, h)`: relayout + repaint + dispatch `window.onresize`;
+- `ewebview_set_default_css(url)`: sets the UA default stylesheet (call before the first page loads, see 5.4). master.css is **no longer built into litehtml**; if not called the page has no UA default styles (`<div>` is not automatically block-level, etc.); sdlbrowser uses `res://html/default.css`;
+- `ewebview_set_js_enabled(bool)`: on by default. Turning it off frees the VM, and the next load strips `<script>`;
+- `ewebview_stop()`: aborts an in-flight load, keeping the content already on screen; `ewebview_reload()`: reloads the current page; `ewebview_get_url()`: the current visible page URL (owned by the engine, valid until the next navigation).
 
-## 11.8 参考实例：WidgetWebview 与 xBrowser
+## 11.8 Reference Examples
 
-**WidgetWebview**（`browser/libs/widget++/src/WidgetWebview/`）是标准嵌入范式，映射关系一目了然：
+### sdlbrowser (this repo `bin/sdlbrowser/`, the primary reference)
 
-| widget++ 虚函数 | ewebview 调用 |
+An SDL2 desktop browser shell built with the repo (`main.c`, ~1300 lines, pure C99) — the **minimal complete embedder** of engine + `port_sdl2`, and a living reference directly runnable on the host. The mapping:
+
+| sdlbrowser | ewebview calls |
 | --- | --- |
-| 构造/析构 | `eweb_port_ewokos` + `ewebview_create` / 归还收养帧 + `ewebview_destroy` |
-| `onTimer` | `ewebview_tick()`（30Hz 窗口定时器驱动） |
-| `onRepaint` | blit 收养的帧（`frameGraph` 零拷贝强转 + 11.4 位移公式） |
-| `onResize` | `ewebview_set_viewport()` |
-| `onMouseEvent` | 换算 client 坐标 → `ewebview_post_event()` |
-| `onScroll` | `uiLocalScroll()`：clamp → 移动 live offset → `ewebview_scroll()` |
+| init | `SDL_Init(VIDEO)` → `eweb_port_sdl2_set_dpr()` → `eweb_port_sdl2()` → `ewebview_create()` |
+| install listeners | `cb_frame`/`cb_scroll`/`cb_url`/`cb_status`/`cb_build_status`/`cb_dialog`/`cb_task_*` |
+| first screen | `ewebview_set_viewport()` + `ewebview_set_default_css("res://html/default.css")` + `ewebview_load("res://html/default.html")` |
+| main loop | `ewebview_tick()` per beat; `cb_frame` adopts the new frame and parks the old one in `frame_prev`, and `upload_frame()` releases the old frame via `ewebview_release_frame()` only after the new frame is copied into the texture |
+| repaint | the frame `SDL_Surface` uploaded to a streaming `SDL_Texture` → `SDL_RenderCopy` into the content area using the 11.4 displacement formula (with dpr) |
+| input | SDL mouse/keyboard events → convert to client coordinates → `ewebview_post_event()`; wheel → `browser_ui_scroll()` clamp + move live offset + `ewebview_scroll()` |
+| address bar/history | `on_url` records history and refreshes the address bar; forward/back/stop/reload buttons go through `ewebview_load/stop/reload` |
 
-**xBrowser**（`browser/apps/xBrowser/`）在 WidgetWebview 之上加应用逻辑：`BrowserWidget` 覆写 `onTaskFailed`——`TASK_HTML` 失败且重试未满 6 次时记下 URL、按 30Hz 定时器约 1.5 秒后自动 `reload()`；`onTasksEnd` 归零重试计数。状态栏、标题栏、地址栏分别消费 `on_status/on_title/on_url`。
-
-链接顺序（`apps/xBrowser/Makefile`，静态库按依赖序）：
+Link order (`bin/sdlbrowser/Makefile`, linked with `$(CXX)` to bring in libstdc++):
 
 ```
-$(EWOK_LIB_X) -lWidgetWebview -lewebview -lmario -lwebp -llitehtml \
+-lewebview -llitehtml -lmario_jsn -lwebp -ltinyhttpsc $(SDL2_LIBS) -lm -lpthread
+# macOS extra: -framework CoreFoundation (appearance detection, AppleInterfaceStyle)
+```
+
+### WidgetWebview and xBrowser (EwokOS repo side)
+
+**WidgetWebview** (`browser/libs/widget++/src/WidgetWebview/`) wraps the engine as a widget++ control, using `port_ewokos`:
+
+| widget++ virtual | ewebview calls |
+| --- | --- |
+| ctor/dtor | `eweb_port_ewokos` + `ewebview_create` / return adopted frames + `ewebview_destroy` |
+| `onTimer` | `ewebview_tick()` (driven by a 30Hz window timer) |
+| `onRepaint` | blit the adopted frame (`frameGraph` zero-copy cast + the 11.4 displacement formula) |
+| `onResize` | `ewebview_set_viewport()` |
+| `onMouseEvent` | convert to client coordinates → `ewebview_post_event()` |
+| `onScroll` | `uiLocalScroll()`: clamp → move live offset → `ewebview_scroll()` |
+
+**xBrowser** (`browser/apps/xBrowser/`) adds application logic on top of WidgetWebview: `BrowserWidget` overrides `onTaskFailed` — when a `TASK_HTML` fails and retries are under 6, it records the URL and auto-`reload()`s about 1.5 seconds later on the 30Hz timer; `onTasksEnd` zeroes the retry count. The status bar, title bar, and address bar consume `on_status/on_title/on_url` respectively. Link order (static libraries in dependency order):
+
+```
+$(EWOK_LIB_X) -lWidgetWebview -lewebview -lmario_jsn -lwebp -llitehtml \
               -ltinyhttpsc -lsocket $(EWOK_LIB_GRAPH) $(EWOK_LIBC) -lcxx
 ```
 
-`libewebview.a` 在 WidgetWebview 之后；`eweb_port_ewokos()` 被 WidgetWebview 引用，因此参考移植对象文件随库被拉入（见 10.6 的按需链接）。
+`libewebview.a` comes after WidgetWebview; `eweb_port_ewokos()` is referenced by WidgetWebview, so the reference-port object file is pulled in with the library (see the link-on-demand in 10.6).
 
-## 11.9 嵌入检查清单
+## 11.9 Embedding Checklist
 
-- [ ] 每个 UI tick 都调 `ewebview_tick()`（回调全部在这里发生）
-- [ ] `on_frame` 收养的每帧最终都经 `ewebview_release_frame()` 归还；`ewebview_destroy()` 之前全部还清
-- [ ] 监听器回调不阻塞、不长时间占用 UI 线程
-- [ ] 滚动手势走"本地位移 + `ewebview_scroll()`"双步，不要只调 API 等帧
-- [ ] 会话历史（前进/后退栈）记在 `on_url` 里——引擎不管历史
-- [ ] 窗口尺寸变化即 `ewebview_set_viewport()`，否则排版停在旧视口
-- [ ] 用 `on_task_*`/`on_build_status` 给出加载反馈；用 `onTaskFailed(TASK_HTML)` 做重试
+- [ ] call `ewebview_tick()` on every UI tick (all callbacks happen here)
+- [ ] every frame adopted in `on_frame` is eventually returned via `ewebview_release_frame()`; all cleared before `ewebview_destroy()`
+- [ ] listener callbacks do not block or occupy the UI thread for long
+- [ ] scroll gestures go through the two steps "local displacement + `ewebview_scroll()`", not just calling the API and waiting for a frame
+- [ ] session history (the forward/back stack) is recorded in `on_url` — the engine does not manage history
+- [ ] a window size change means `ewebview_set_viewport()`, otherwise layout stays at the old viewport
+- [ ] use `on_task_*`/`on_build_status` to give loading feedback; use `onTaskFailed(TASK_HTML)` for retry
